@@ -36,8 +36,8 @@ mod win_impl {
         take_pwstr, CreateCoreWebView2ControllerCompletedHandler,
         CreateCoreWebView2EnvironmentCompletedHandler, GetCookiesCompletedHandler,
     };
-    use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{CreateSolidBrush, HBRUSH};
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;

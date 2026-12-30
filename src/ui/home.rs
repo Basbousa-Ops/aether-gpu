@@ -308,19 +308,19 @@ fn hero_overglow_banner(
             }
         }
         if ui
-            .add(Button::new("Surprise me").icon(Icon::Sparkles))
+            .add(Button::new("Surprise me").icon(Icon::Flash))
             .clicked()
         {
             app.surprise_me(ui.ctx);
         }
         if let Some(ref tr) = cur_opt {
             let heart_btn = if is_fav {
-                Button::icon_only(Icon::HeartFilled).tinted(pal.accent)
+                Button::icon_only(Icon::Heart).tinted(pal.accent)
             } else {
                 Button::icon_only(Icon::Heart).plain()
             };
             if ui.add(heart_btn).clicked() {
-                app.toggle_favorite(ui.ctx, tr.clone());
+                app.toggle_like(ui.ctx, tr.clone());
             }
         }
         if ui
