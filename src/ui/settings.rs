@@ -98,9 +98,62 @@ fn tab_general(app: &mut AetherApp, ui: &mut Ui) {
 
 fn tab_playback(app: &mut AetherApp, ui: &mut Ui) {
     let mut dsp_changed = false;
+    let pal = app.current_palette;
 
-    section(ui, "Windows WASAPI Audio Output", |ui| {
-        SettingsRow::new("Output Device").icon(Icon::Volume, Color::BLUE).show(ui, |ui| {
+    section(ui, "Playback & Spatial Sound", |ui| {
+        SettingsRow::new("Volume").icon(Icon::Volume, Color::BLUE).show(ui, |ui| {
+            if ui.add(Slider::new(&mut app.dsp.volume, 0.0..=1.0).width(210.0).tint(pal.accent)).changed() {
+                app.dsp.muted = false;
+                dsp_changed = true;
+            }
+            ui.caption(&format!("{:.0}%", app.dsp.volume * 100.0));
+        });
+
+        let mut is_8d = app.dsp.effect == AudioEffect::Sound8D;
+        SettingsRow::new("8D sound (circles your head, best with headphones)")
+            .icon(Icon::Layers, Color::PURPLE)
+            .show(ui, |ui| {
+                if ui.add(Toggle::new(&mut is_8d)).changed() {
+                    app.dsp.effect = if is_8d { AudioEffect::Sound8D } else { AudioEffect::None };
+                    dsp_changed = true;
+                }
+            });
+
+        SettingsRow::new("Automatic 8D speed (slower in calm, faster in loud)")
+            .icon(Icon::Flash, Color::INDIGO)
+            .show(ui, |ui| {
+                if ui.add(Toggle::new(&mut app.dsp.eight_d_auto_speed)).changed() {
+                    dsp_changed = true;
+                }
+            });
+
+        let mut norm_on = app.dsp.normalization != NormalizationMode::Off;
+        SettingsRow::new("Normalize volume")
+            .icon(Icon::Sliders, Color::GREEN)
+            .show(ui, |ui| {
+                if ui.add(Toggle::new(&mut norm_on)).changed() {
+                    app.dsp.normalization = if norm_on {
+                        NormalizationMode::Normal
+                    } else {
+                        NormalizationMode::Off
+                    };
+                    dsp_changed = true;
+                }
+            });
+
+        SettingsRow::new("Volume level").show(ui, |ui| {
+            let labels: Vec<&str> = NormalizationMode::ALL.iter().map(|m| m.name()).collect();
+            let mut idx = NormalizationMode::ALL
+                .iter()
+                .position(|m| *m == app.dsp.normalization)
+                .unwrap_or(2);
+            if ComboBox::new(&mut idx, &labels).width(190.0).show(ui) {
+                app.dsp.normalization = NormalizationMode::ALL[idx];
+                dsp_changed = true;
+            }
+        });
+
+        SettingsRow::new("Audio output (WASAPI)").icon(Icon::Music, Color::TEAL).show(ui, |ui| {
             let opts: Vec<&str> = app.output_devices.iter().map(|s| s.as_str()).collect();
             if ComboBox::new(&mut app.selected_device_idx, &opts).width(240.0).show(ui) {
                 let picked = app.output_devices.get(app.selected_device_idx).cloned();
@@ -115,23 +168,30 @@ fn tab_playback(app: &mut AetherApp, ui: &mut Ui) {
             }
         });
 
-        SettingsRow::new("Loudness Normalization").icon(Icon::Sliders, Color::GREEN).show(ui, |ui| {
-            let labels: Vec<&str> = NormalizationMode::ALL.iter().map(|m| m.name()).collect();
-            let mut idx = NormalizationMode::ALL
-                .iter()
-                .position(|m| *m == app.dsp.normalization)
-                .unwrap_or(2);
-            if ComboBox::new(&mut idx, &labels).width(190.0).show(ui) {
-                app.dsp.normalization = NormalizationMode::ALL[idx];
-                dsp_changed = true;
-            }
-        });
-
-        SettingsRow::new("Perceptual Ear Volume Curve").icon(Icon::Music, Color::TEAL).show(ui, |ui| {
+        SettingsRow::new("Perceptual Ear Volume Curve").show(ui, |ui| {
             if ui.add(Toggle::new(&mut app.dsp.volume_by_ear)).changed() {
                 dsp_changed = true;
             }
         });
+
+        // Live active stream codec & bitrate badge
+        let info = &app.current_source_info;
+        if !info.codec.is_empty() {
+            ui.space(4.0);
+            ui.horizontal(|ui| {
+                ui.secondary(&format!(
+                    "Currently playing: {} ({})",
+                    info.codec,
+                    if info.origin.is_empty() { "Native" } else { &info.origin }
+                ));
+                let badge = format!(
+                    "{} kbps • {} Hz",
+                    if info.bitrate_kbps > 0 { info.bitrate_kbps } else { 128 },
+                    if info.sample_rate > 0 { info.sample_rate } else { 44100 }
+                );
+                ui.add(Button::new(&badge).tinted(Color::BLUE).small());
+            });
+        }
     });
 
     ui.space(10.0);
