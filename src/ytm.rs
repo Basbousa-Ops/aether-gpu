@@ -8,8 +8,8 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use sha1::{Digest as _, Sha1};
 
-use crate::db::Database;
-use crate::models::{HomeSection, Playlist, Track};
+use crate::db::{app_cache_dir, Database};
+use crate::models::{HomeSection, Playlist, Track, YtmAuthStatus};
 
 const YTM_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -45,14 +45,94 @@ impl YtmAuth {
     }
 
     pub fn sapisid_hash(&self) -> String {
+        self.sapisid_hash_for_origin("https://music.youtube.com")
+    }
+
+    pub fn sapisid_hash_for_origin(&self, origin: &str) -> String {
         let ts = Utc::now().timestamp();
-        let input = format!("{ts} {} https://music.youtube.com", self.sapisid);
+        let input = format!("{ts} {} {origin}", self.sapisid);
         let digest = Sha1::digest(input.as_bytes());
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         format!("SAPISIDHASH {ts}_{hex}")
     }
 }
 
+pub fn yt_cookies_file_path() -> std::path::PathBuf {
+    app_cache_dir().join("yt_cookies.txt")
+}
+
+pub fn ytm_get_status(db: &Database) -> Result<YtmAuthStatus, String> {
+    let connected = YtmAuth::load(db).is_some();
+    let account_name = db.get_setting(KEY_YTM_ACCOUNT_NAME)?;
+    let handle = db.get_setting(KEY_YTM_HANDLE)?;
+    let avatar_url = db.get_setting(KEY_YTM_AVATAR_URL)?;
+    Ok(YtmAuthStatus {
+        connected,
+        account_name,
+        handle,
+        avatar_url,
+    })
+}
+
+pub async fn ytm_save_session(
+    db: &Database,
+    http: &Client,
+    cookie_header: String,
+    sapisid: String,
+    netscape_txt: Option<String>,
+) -> Result<YtmAuthStatus, String> {
+    let clean_cookies = cookie_header.trim().to_string();
+    let clean_sapisid = sapisid.trim().to_string();
+    if clean_cookies.is_empty() || clean_sapisid.is_empty() {
+        return Err("Missing required YouTube SAPISID session cookies".to_string());
+    }
+
+    db.set_setting(KEY_YTM_COOKIES, &clean_cookies)?;
+    db.set_setting(KEY_YTM_SAPISID, &clean_sapisid)?;
+
+    if let Some(txt) = netscape_txt {
+        let path = yt_cookies_file_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = std::fs::write(&path, txt) {
+            tracing::warn!("[YTM] Failed writing Netscape yt_cookies.txt: {e}");
+        } else {
+            tracing::info!("[YTM] Wrote Netscape YouTube cookies to {}", path.display());
+        }
+    }
+
+    let auth = YtmAuth {
+        cookies: clean_cookies,
+        sapisid: clean_sapisid,
+    };
+
+    let (account_name, handle, avatar_url) = fetch_ytm_account_info(http, &auth).await;
+    let _ = db.set_setting(KEY_YTM_ACCOUNT_NAME, &account_name);
+    if let Some(ref h) = handle {
+        let _ = db.set_setting(KEY_YTM_HANDLE, h);
+    } else {
+        let _ = db.delete_setting(KEY_YTM_HANDLE);
+    }
+    if let Some(ref av) = avatar_url {
+        let _ = db.set_setting(KEY_YTM_AVATAR_URL, av);
+    } else {
+        let _ = db.delete_setting(KEY_YTM_AVATAR_URL);
+    }
+
+    tracing::info!(
+        "[YTM] Signed in to YouTube as '{}' (handle={:?})",
+        account_name,
+        handle
+    );
+
+    Ok(YtmAuthStatus {
+        connected: true,
+        account_name: Some(account_name),
+        handle,
+        avatar_url,
+    })
+}
 
 pub fn ytm_disconnect(db: &Database) -> Result<(), String> {
     let _ = db.delete_setting(KEY_YTM_COOKIES);
@@ -60,6 +140,7 @@ pub fn ytm_disconnect(db: &Database) -> Result<(), String> {
     let _ = db.delete_setting(KEY_YTM_ACCOUNT_NAME);
     let _ = db.delete_setting(KEY_YTM_HANDLE);
     let _ = db.delete_setting(KEY_YTM_AVATAR_URL);
+    let _ = std::fs::remove_file(yt_cookies_file_path());
     tracing::info!("[YTM] Disconnected Google / YouTube Music session");
     Ok(())
 }

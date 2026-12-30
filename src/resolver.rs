@@ -23,6 +23,8 @@ use crate::ytm;
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const VISIONOS_UA: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const ANDROID_VR_UA: &str =
+    "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 const VISITOR_TTL: Duration = Duration::from_secs(7200);
 
 static VIDEO_ID_RE: Lazy<Regex> = Lazy::new(|| {
@@ -66,7 +68,8 @@ pub struct AudioResolver {
     pub http: Client,
     pub cache_dir: PathBuf,
     visitor_data: RwLock<Option<(String, Instant)>>,
-    yt_dlp_path: Option<PathBuf>,
+    yt_dlp_path: RwLock<Option<PathBuf>>,
+    node_path: Option<PathBuf>,
 }
 
 impl AudioResolver {
@@ -74,17 +77,68 @@ impl AudioResolver {
         let cache_dir = app_cache_dir().join("audio");
         let _ = std::fs::create_dir_all(&cache_dir);
         let yt_dlp_path = find_yt_dlp();
+        let node_path = find_node_runtime();
         if let Some(ref p) = yt_dlp_path {
-            tracing::info!("[Resolver] Found yt-dlp fallback at {}", p.display());
+            tracing::info!("[Resolver] Found yt-dlp engine at {}", p.display());
         } else {
-            tracing::info!("[Resolver] InnerTube VISIONOS primary active (no local yt-dlp binary found)");
+            tracing::info!("[Resolver] InnerTube primary active (yt-dlp will auto-fetch if needed)");
+        }
+        if let Some(ref n) = node_path {
+            tracing::info!("[Resolver] Found Node.js JS runtime at {}", n.display());
         }
         Self {
             http,
             cache_dir,
             visitor_data: RwLock::new(None),
-            yt_dlp_path,
+            yt_dlp_path: RwLock::new(yt_dlp_path),
+            node_path,
         }
+    }
+
+    async fn ensure_yt_dlp(&self) -> Option<PathBuf> {
+        if let Some(p) = self.yt_dlp_path.read().await.clone() {
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        if let Some(p) = find_yt_dlp() {
+            *self.yt_dlp_path.write().await = Some(p.clone());
+            return Some(p);
+        }
+        // Auto-download official yt-dlp.exe once into %LOCALAPPDATA%\aether-gpu\bin\yt-dlp.exe
+        let bin_dir = app_cache_dir().join("bin");
+        let _ = std::fs::create_dir_all(&bin_dir);
+        let target = bin_dir.join("yt-dlp.exe");
+        let part = bin_dir.join("yt-dlp.exe.part");
+        tracing::info!("[Resolver] Downloading official yt-dlp.exe fallback into {}", target.display());
+        let resp = self
+            .http
+            .get("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe")
+            .header("User-Agent", BROWSER_UA)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let mut f = tokio::fs::File::create(&part).await.ok()?;
+        let mut stream = resp.bytes_stream();
+        let mut total = 0u64;
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.ok()?;
+            f.write_all(&bytes).await.ok()?;
+            total += bytes.len() as u64;
+        }
+        let _ = f.flush().await;
+        drop(f);
+        if total < 1_000_000 {
+            let _ = tokio::fs::remove_file(&part).await;
+            return None;
+        }
+        let _ = tokio::fs::rename(&part, &target).await;
+        tracing::info!("[Resolver] Downloaded yt-dlp.exe ({:.1} MB)", total as f64 / 1_048_576.0);
+        *self.yt_dlp_path.write().await = Some(target.clone());
+        Some(target)
     }
 
     pub fn cached_file_for_video(&self, video_id: &str) -> Option<PathBuf> {
@@ -229,97 +283,220 @@ impl AudioResolver {
             });
         }
 
-        // Optional YouTube Cookie settings (solves VPN bot-checks!)
-        let yt_cookie_header = db
-            .get_setting("yt_cookie_header")
-            .ok()
-            .flatten()
-            .filter(|s| !s.trim().is_empty());
-        let yt_cookies_file = db
+        // Gather YouTube authentication (1. Built-in YouTube Login -> 2. Manual Settings fallback)
+        let ytm_auth = ytm::YtmAuth::load(db);
+        let auto_cookies_path = ytm::yt_cookies_file_path();
+        let manual_cookies_file = db
             .get_setting("yt_cookies_path")
             .ok()
             .flatten()
             .filter(|s| !s.trim().is_empty());
+        let manual_cookie_header = db
+            .get_setting("yt_cookie_header")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
 
-        let effective_cookie = yt_cookie_header.or_else(|| {
-            yt_cookies_file
-                .as_deref()
-                .and_then(parse_netscape_cookies_to_header)
-        });
+        let effective_cookies_file: Option<String> = if auto_cookies_path.exists() {
+            Some(auto_cookies_path.display().to_string())
+        } else {
+            manual_cookies_file
+        };
 
-        // Layer 3A: Ultra-fast Native Rust InnerTube VISIONOS 1.02 (M4A/AAC itag 140 preferred)
+        let effective_cookie_header: Option<String> = ytm_auth
+            .as_ref()
+            .map(|a| a.cookies.clone())
+            .or(manual_cookie_header)
+            .or_else(|| {
+                effective_cookies_file
+                    .as_deref()
+                    .and_then(parse_netscape_cookies_to_header)
+            });
+
+        let effective_sapisid_auth: Option<String> = ytm_auth
+            .as_ref()
+            .map(|a| a.sapisid_hash_for_origin("https://www.youtube.com"))
+            .or_else(|| {
+                effective_cookie_header
+                    .as_deref()
+                    .and_then(extract_sapisid_from_header)
+                    .map(|sid| {
+                        ytm::YtmAuth {
+                            cookies: String::new(),
+                            sapisid: sid,
+                        }
+                        .sapisid_hash_for_origin("https://www.youtube.com")
+                    })
+            });
+
+        let mut last_err = String::new();
+
+        // Layer 3A: Ultra-fast Native Rust InnerTube VISIONOS 1.02
         match self
-            .fetch_via_innertube_visionos(&vid, effective_cookie.as_deref())
+            .fetch_via_innertube_visionos(
+                &vid,
+                effective_cookie_header.as_deref(),
+                effective_sapisid_auth.as_deref(),
+            )
             .await
         {
             Ok((stream_url, ext, bitrate_kbps)) => {
-                let target = self
-                    .download_to_cache(&vid, &ext, &stream_url, VISIONOS_UA, effective_cookie.as_deref())
-                    .await?;
-                self.prune_cache_if_needed(max_cache_mb);
-                return Ok(ResolvedAudioFile {
-                    path: target.clone(),
-                    info: AudioSourceInfo {
-                        codec: ext.to_uppercase(),
-                        bitrate_kbps,
-                        origin: "ISRC -> YT Topic (VISIONOS)".to_string(),
-                        file_path: Some(target.display().to_string()),
-                        ytm_video_id: Some(vid),
-                        matched_title: matched.matched_title,
-                        matched_artist: matched.matched_artist,
-                        ..Default::default()
-                    },
-                });
+                match self
+                    .download_to_cache(
+                        &vid,
+                        &ext,
+                        &stream_url,
+                        VISIONOS_UA,
+                        effective_cookie_header.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(target) => {
+                        self.prune_cache_if_needed(max_cache_mb);
+                        return Ok(ResolvedAudioFile {
+                            path: target.clone(),
+                            info: AudioSourceInfo {
+                                codec: ext.to_uppercase(),
+                                bitrate_kbps,
+                                origin: "ISRC -> YT Topic (VISIONOS)".to_string(),
+                                file_path: Some(target.display().to_string()),
+                                ytm_video_id: Some(vid),
+                                matched_title: matched.matched_title,
+                                matched_artist: matched.matched_artist,
+                                ..Default::default()
+                            },
+                        });
+                    }
+                    Err(dl_err) => {
+                        tracing::warn!(
+                            "[Resolver] VISIONOS CDN download failed for {} ({dl_err}); falling through to ANDROID_VR / yt-dlp",
+                            vid
+                        );
+                        last_err = dl_err;
+                    }
+                }
             }
             Err(e) => {
                 tracing::warn!(
-                    "[Resolver] InnerTube VISIONOS failed for {} ({e}); trying yt-dlp fallback",
+                    "[Resolver] InnerTube VISIONOS failed for {} ({e}); trying ANDROID_VR / yt-dlp",
                     vid
                 );
-                // Layer 3B: yt-dlp fallback (supports --cookies file seamlessly!)
-                if let Some(ref ytdlp) = self.yt_dlp_path {
-                    match self
-                        .download_via_yt_dlp(ytdlp, &vid, yt_cookies_file.as_deref())
-                        .await
-                    {
-                        Ok(path) => {
-                            self.prune_cache_if_needed(max_cache_mb);
-                            return Ok(ResolvedAudioFile {
-                                path: path.clone(),
-                                info: AudioSourceInfo {
-                                    codec: path
-                                        .extension()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("M4A")
-                                        .to_uppercase(),
-                                    bitrate_kbps: 128,
-                                    origin: "yt-dlp Fallback".to_string(),
-                                    file_path: Some(path.display().to_string()),
-                                    ytm_video_id: Some(vid),
-                                    matched_title: matched.matched_title,
-                                    matched_artist: matched.matched_artist,
-                                    ..Default::default()
-                                },
-                            });
-                        }
-                        Err(yt_err) => {
-                            return Err(format!(
-                                "{e} | yt-dlp: {yt_err}. Tip: If using a VPN, add your YouTube cookies.txt in Settings -> Connections."
-                            ));
-                        }
-                    }
-                }
-                return Err(format!(
-                    "{e}. Tip: If using a VPN, add a YouTube cookies.txt path or Cookie header in Settings -> Connections."
-                ));
+                last_err = e;
             }
         }
+
+        // Layer 3B: Native Rust InnerTube ANDROID_VR 1.65.10 (direct M4A stream, often bypasses VISIONOS 403!)
+        match self
+            .fetch_via_innertube_android_vr(
+                &vid,
+                effective_cookie_header.as_deref(),
+                effective_sapisid_auth.as_deref(),
+            )
+            .await
+        {
+            Ok((stream_url, ext, bitrate_kbps)) => {
+                match self
+                    .download_to_cache(
+                        &vid,
+                        &ext,
+                        &stream_url,
+                        ANDROID_VR_UA,
+                        effective_cookie_header.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(target) => {
+                        self.prune_cache_if_needed(max_cache_mb);
+                        return Ok(ResolvedAudioFile {
+                            path: target.clone(),
+                            info: AudioSourceInfo {
+                                codec: ext.to_uppercase(),
+                                bitrate_kbps,
+                                origin: "ISRC -> YT Topic (ANDROID_VR)".to_string(),
+                                file_path: Some(target.display().to_string()),
+                                ytm_video_id: Some(vid),
+                                matched_title: matched.matched_title,
+                                matched_artist: matched.matched_artist,
+                                ..Default::default()
+                            },
+                        });
+                    }
+                    Err(dl_err) => {
+                        tracing::warn!(
+                            "[Resolver] ANDROID_VR CDN download failed for {} ({dl_err}); falling through to yt-dlp",
+                            vid
+                        );
+                        last_err = dl_err;
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("[Resolver] InnerTube ANDROID_VR failed for {} ({e})", vid);
+                if last_err.is_empty() {
+                    last_err = e;
+                }
+            }
+        }
+
+        // Layer 3C: Bulletproof yt-dlp + Netscape cookies + Node.js JS runtime (deciphers all YouTube n-challenges & avoids 403!)
+        if let Some(ytdlp) = self.ensure_yt_dlp().await {
+            match self
+                .download_via_yt_dlp(&ytdlp, &vid, effective_cookies_file.as_deref())
+                .await
+            {
+                Ok(path) => {
+                    self.prune_cache_if_needed(max_cache_mb);
+                    return Ok(ResolvedAudioFile {
+                        path: path.clone(),
+                        info: AudioSourceInfo {
+                            codec: path
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("M4A")
+                                .to_uppercase(),
+                            bitrate_kbps: 128,
+                            origin: if effective_cookies_file.is_some() {
+                                "YouTube Signed-In (yt-dlp)".to_string()
+                            } else {
+                                "YouTube (yt-dlp)".to_string()
+                            },
+                            file_path: Some(path.display().to_string()),
+                            ytm_video_id: Some(vid),
+                            matched_title: matched.matched_title,
+                            matched_artist: matched.matched_artist,
+                            ..Default::default()
+                        },
+                    });
+                }
+                Err(yt_err) => {
+                    tracing::warn!("[Resolver] yt-dlp failed for {}: {}", vid, yt_err);
+                    last_err = yt_err;
+                }
+            }
+        }
+
+        let err_lower = last_err.to_ascii_lowercase();
+        if (err_lower.contains("sign in")
+            || err_lower.contains("login_required")
+            || err_lower.contains("bot")
+            || err_lower.contains("403"))
+            && effective_cookies_file.is_none()
+            && effective_cookie_header.is_none()
+        {
+            return Err(
+                "YouTube requires sign-in on this network (VPN anti-bot). Click 'Sign in YT' in the top bar!"
+                    .to_string(),
+            );
+        }
+
+        Err(last_err)
     }
 
     async fn fetch_via_innertube_visionos(
         &self,
         video_id: &str,
         cookie_header: Option<&str>,
+        sapisid_auth: Option<&str>,
     ) -> Result<(String, String, u32), String> {
         let visitor = self.get_visitor_data().await;
         let body = json!({
@@ -354,13 +531,20 @@ impl AudioResolver {
             .header("User-Agent", VISIONOS_UA)
             .header("X-Youtube-Client-Name", "101")
             .header("X-Youtube-Client-Version", "1.02")
-            .header("Origin", "https://www.youtube.com");
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/");
 
         if let Some(ref vis) = visitor {
             req = req.header("X-Goog-Visitor-Id", vis);
         }
         if let Some(ck) = cookie_header {
             req = req.header("Cookie", ck);
+        }
+        if let Some(auth) = sapisid_auth {
+            req = req
+                .header("Authorization", auth)
+                .header("X-Origin", "https://www.youtube.com")
+                .header("X-Goog-AuthUser", "0");
         }
 
         let resp = req
@@ -377,67 +561,73 @@ impl AudioResolver {
             .await
             .map_err(|e| format!("InnerTube JSON error: {e}"))?;
 
-        let status = data
-            .pointer("/playabilityStatus/status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("UNKNOWN");
-        if status != "OK" {
-            let reason = data
-                .pointer("/playabilityStatus/reason")
-                .and_then(|v| v.as_str())
-                .unwrap_or("not playable");
-            return Err(format!("YouTube playability={status}: {reason}"));
+        extract_best_m4a_format(&data)
+    }
+
+    async fn fetch_via_innertube_android_vr(
+        &self,
+        video_id: &str,
+        cookie_header: Option<&str>,
+        sapisid_auth: Option<&str>,
+    ) -> Result<(String, String, u32), String> {
+        let visitor = self.get_visitor_data().await;
+        let body = json!({
+            "context": {
+                "client": {
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": "1.65.10",
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "osName": "Android",
+                    "osVersion": "12L",
+                    "androidSdkVersion": 32,
+                    "userAgent": ANDROID_VR_UA,
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        });
+
+        let mut req = self
+            .http
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", ANDROID_VR_UA)
+            .header("X-Youtube-Client-Name", "28")
+            .header("X-Youtube-Client-Version", "1.65.10")
+            .header("Origin", "https://www.youtube.com");
+
+        if let Some(ref vis) = visitor {
+            req = req.header("X-Goog-Visitor-Id", vis);
+        }
+        if let Some(ck) = cookie_header {
+            req = req.header("Cookie", ck);
+        }
+        if let Some(auth) = sapisid_auth {
+            req = req
+                .header("Authorization", auth)
+                .header("X-Origin", "https://www.youtube.com")
+                .header("X-Goog-AuthUser", "0");
         }
 
-        let formats = data
-            .pointer("/streamingData/adaptiveFormats")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| "Missing adaptiveFormats".to_string())?;
-
-        // Strictly prefer audio/mp4 (AAC M4A, itag 140/141/139) so pure-Rust symphonia decodes natively!
-        let mut best: Option<(u8, i64, String, String)> = None;
-        for fmt in formats {
-            let Some(raw_mime) = fmt.get("mimeType").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if !raw_mime.starts_with("audio/") {
-                continue;
-            }
-            let Some(url) = fmt
-                .get("url")
-                .and_then(|v| v.as_str())
-                .filter(|u| u.starts_with("http"))
-            else {
-                continue;
-            };
-            let clean_mime = raw_mime.split(';').next().unwrap_or("").trim();
-            let itag = fmt.get("itag").and_then(|v| v.as_u64()).unwrap_or(0);
-            let tier: u8 = if itag == 141 || itag == 140 {
-                4
-            } else if clean_mime == "audio/mp4" {
-                3
-            } else if clean_mime == "audio/mpeg" {
-                2
-            } else {
-                continue; // skip WebM/Opus since symphonia decodes AAC/MP4 natively
-            };
-            let bitrate = fmt.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
-            let ext = if clean_mime == "audio/mpeg" {
-                "mp3".to_string()
-            } else {
-                "m4a".to_string()
-            };
-            let replace = match &best {
-                None => true,
-                Some((bt, bbr, _, _)) => tier > *bt || (tier == *bt && bitrate > *bbr),
-            };
-            if replace {
-                best = Some((tier, bitrate, url.to_string(), ext));
-            }
+        let resp = req
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("InnerTube ANDROID_VR network error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("InnerTube ANDROID_VR HTTP {}", resp.status()));
         }
 
-        let (_, br, url, ext) = best.ok_or_else(|| "No M4A/AAC audio stream returned".to_string())?;
-        Ok((url, ext, (br / 1000).max(96) as u32))
+        let data: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("InnerTube JSON error: {e}"))?;
+
+        extract_best_m4a_format(&data)
     }
 
     async fn download_to_cache(
@@ -451,7 +641,13 @@ impl AudioResolver {
         let final_path = self.cache_dir.join(format!("{video_id}.{ext}"));
         let part_path = self.cache_dir.join(format!("{video_id}.{ext}.part"));
 
-        let mut req = self.http.get(url).header("User-Agent", ua);
+        let mut req = self
+            .http
+            .get(url)
+            .header("User-Agent", ua)
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/")
+            .header("Accept", "*/*");
         if let Some(ck) = cookie_header {
             req = req.header("Cookie", ck);
         }
@@ -500,15 +696,24 @@ impl AudioResolver {
         cookies_file: Option<&str>,
     ) -> Result<PathBuf, String> {
         let out_path = self.cache_dir.join(format!("{video_id}.m4a"));
+        let part_path = self.cache_dir.join(format!("{video_id}.dl.m4a"));
+        let _ = std::fs::remove_file(&part_path);
         let url = format!("https://www.youtube.com/watch?v={video_id}");
         let mut cmd = tokio::process::Command::new(yt_dlp);
         cmd.arg("--no-playlist")
+            .arg("--no-part")
+            .arg("--force-overwrites")
             .arg("-f")
-            .arg("bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio")
+            .arg("140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio")
             .arg("-o")
-            .arg(&out_path)
+            .arg(&part_path)
             .arg("--no-warnings")
             .arg("--quiet");
+
+        if let Some(ref node) = self.node_path {
+            cmd.arg("--js-runtimes")
+                .arg(format!("node:{}", node.display()));
+        }
 
         if let Some(ck) = cookies_file {
             if Path::new(ck).exists() {
@@ -529,14 +734,29 @@ impl AudioResolver {
             .await
             .map_err(|e| format!("Failed to spawn yt-dlp: {e}"))?;
         if !output.status.success() {
+            let _ = std::fs::remove_file(&part_path);
             let err = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("yt-dlp failed: {}", err.trim()));
+            let cleaned = err
+                .lines()
+                .rev()
+                .find(|l| l.contains("ERROR:"))
+                .unwrap_or(err.trim());
+            return Err(format!("yt-dlp: {}", cleaned.trim()));
         }
-        if out_path.exists() {
-            Ok(out_path)
-        } else {
-            Err("yt-dlp finished without writing output file".to_string())
+        if let Ok(meta) = std::fs::metadata(&part_path) {
+            if meta.len() > 4096 {
+                let _ = std::fs::rename(&part_path, &out_path);
+                tracing::info!(
+                    "[Resolver] Cached via yt-dlp {} ({:.1} MB) -> {}",
+                    video_id,
+                    meta.len() as f64 / 1_048_576.0,
+                    out_path.display()
+                );
+                return Ok(out_path);
+            }
         }
+        let _ = std::fs::remove_file(&part_path);
+        Err("yt-dlp finished without writing audio file".to_string())
     }
 
     /// Exact Deezer ISRC -> Official YouTube Music `[Artist - Topic]` matcher + YTM search fallback.
@@ -956,6 +1176,84 @@ fn score_candidate(target: &Track, cand: &Track, rank: usize) -> f64 {
     score
 }
 
+fn extract_best_m4a_format(data: &Value) -> Result<(String, String, u32), String> {
+    let status = data
+        .pointer("/playabilityStatus/status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("UNKNOWN");
+    if status != "OK" {
+        let reason = data
+            .pointer("/playabilityStatus/reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("not playable");
+        return Err(format!("YouTube playability={status}: {reason}"));
+    }
+
+    let formats = data
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Missing adaptiveFormats".to_string())?;
+
+    let mut best: Option<(u8, i64, String, String)> = None;
+    for fmt in formats {
+        let Some(raw_mime) = fmt.get("mimeType").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !raw_mime.starts_with("audio/") {
+            continue;
+        }
+        let Some(url) = fmt
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|u| u.starts_with("http"))
+        else {
+            continue;
+        };
+        let clean_mime = raw_mime.split(';').next().unwrap_or("").trim();
+        let itag = fmt.get("itag").and_then(|v| v.as_u64()).unwrap_or(0);
+        let tier: u8 = if itag == 141 || itag == 140 {
+            4
+        } else if clean_mime == "audio/mp4" {
+            3
+        } else if clean_mime == "audio/mpeg" {
+            2
+        } else {
+            continue;
+        };
+        let bitrate = fmt.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
+        let ext = if clean_mime == "audio/mpeg" {
+            "mp3".to_string()
+        } else {
+            "m4a".to_string()
+        };
+        let replace = match &best {
+            None => true,
+            Some((bt, bbr, _, _)) => tier > *bt || (tier == *bt && bitrate > *bbr),
+        };
+        if replace {
+            best = Some((tier, bitrate, url.to_string(), ext));
+        }
+    }
+
+    let (_, br, url, ext) = best.ok_or_else(|| "No M4A/AAC audio stream returned".to_string())?;
+    Ok((url, ext, (br / 1000).max(96) as u32))
+}
+
+fn extract_sapisid_from_header(cookie_header: &str) -> Option<String> {
+    for part in cookie_header.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            let key = k.trim();
+            if key == "SAPISID" || key == "__Secure-3PAPISID" {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn parse_netscape_cookies_to_header(path: &str) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
     let mut pairs = Vec::new();
@@ -979,14 +1277,46 @@ fn parse_netscape_cookies_to_header(path: &str) -> Option<String> {
     }
 }
 
+pub fn find_node_runtime() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe"),
+    ];
+    for c in candidates {
+        if c.exists() {
+            return Some(c);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join("node.exe");
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 pub fn find_yt_dlp() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("yt-dlp.exe"));
+            candidates.push(dir.join("yt-dlp-x86_64-pc-windows-msvc.exe"));
             candidates.push(dir.join("binaries").join("yt-dlp.exe"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(
+                    parent
+                        .join("aether-player")
+                        .join("src-tauri")
+                        .join("binaries")
+                        .join("yt-dlp-x86_64-pc-windows-msvc.exe"),
+                );
+            }
         }
     }
+    candidates.push(app_cache_dir().join("bin").join("yt-dlp.exe"));
     if let Some(local) = dirs::data_local_dir() {
         candidates.push(local.join("Programs").join("Aether").join("binaries").join("yt-dlp.exe"));
         candidates.push(local.join("Programs").join("Aether").join("yt-dlp.exe"));

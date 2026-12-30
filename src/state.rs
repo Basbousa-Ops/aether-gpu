@@ -10,6 +10,7 @@ use reqwest::Client;
 use rust_glass::prelude::*;
 
 use crate::audio::{AudioSnapshot, DspParams, NativeAudioHost};
+use crate::auth_window;
 use crate::covers::CoverCache;
 use crate::db::{default_db_path, AudioMatchRecord, Database};
 use crate::discord::DiscordRpcManager;
@@ -17,7 +18,7 @@ use crate::lyrics;
 use crate::models::{
     builtin_eq_presets, AudioEffect, AudioSourceInfo, EqPreset, HomeSection, ListeningStats,
     LoopyConfig, LyricsData, NormalizationMode, Playlist, PlaylistSort, RepeatMode, SkipZone,
-    SpotifyArtistDetail, SpotifyAuthStatus, SpotifySearchResults, Track,
+    SpotifyArtistDetail, SpotifyAuthStatus, SpotifySearchResults, Track, YtmAuthStatus,
 };
 use crate::resolver::{scan_local_folders, track_from_local_path, AudioResolver};
 use crate::scenes::SceneKind;
@@ -122,6 +123,8 @@ pub enum UiEvent {
         total: usize,
     },
     SpotifyConnected(SpotifyAuthStatus),
+    YtmConnected(YtmAuthStatus),
+    AuthWindowClosed(Option<String>),
     Toast {
         icon: Option<Icon>,
         message: String,
@@ -170,6 +173,10 @@ pub struct AetherApp {
 
     // Library & Catalog Data
     pub spotify_status: SpotifyAuthStatus,
+    pub ytm_status: YtmAuthStatus,
+    pub yt_login_pending: bool,
+    pub spotify_login_pending: bool,
+    pub retry_track_after_yt_login: Option<Track>,
     pub home_sections: Vec<HomeSection>,
     pub home_chip: usize, // 0 = All, 1 = Music, 2 = Mixes
     pub playlists: Vec<Playlist>,
@@ -261,6 +268,7 @@ impl AetherApp {
 
         // Instant Frame-1 Load from existing live aether.db!
         let spotify_status = spotify::spotify_get_status(&db).unwrap_or_default();
+        let ytm_status = ytm::ytm_get_status(&db).unwrap_or_default();
         let playlists = db.get_playlists().unwrap_or_default();
         let favorites = db.get_favorites().unwrap_or_default();
         let favorite_ids: HashSet<String> = favorites.iter().map(|t| t.id.clone()).collect();
@@ -347,6 +355,10 @@ impl AetherApp {
             energy_saver: false,
             max_cache_mb,
             spotify_status,
+            ytm_status,
+            yt_login_pending: false,
+            spotify_login_pending: false,
+            retry_track_after_yt_login: None,
             home_sections: Vec::new(),
             home_chip: 0,
             playlists,
@@ -988,6 +1000,111 @@ impl AetherApp {
         });
     }
 
+    pub fn trigger_youtube_login(&mut self, ctx: &mut Context) {
+        if self.yt_login_pending {
+            ctx.toast(Some(Icon::Info), "YouTube sign-in window is already open");
+            return;
+        }
+        self.yt_login_pending = true;
+        if self.last_error.is_some() {
+            self.retry_track_after_yt_login = self.current_track.clone();
+        }
+        let db = self.db.clone();
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        let waker = ctx.waker();
+        let rt_handle = self.runtime.handle().clone();
+
+        if let Err(e) = auth_window::open_youtube_login_window(move |res| match res {
+            Ok(sess) => {
+                rt_handle.spawn(async move {
+                    match ytm::ytm_save_session(
+                        &db,
+                        &http,
+                        sess.cookie_header,
+                        sess.sapisid,
+                        Some(sess.netscape_cookies_txt),
+                    )
+                    .await
+                    {
+                        Ok(status) => {
+                            let _ = tx.send(UiEvent::YtmConnected(status));
+                        }
+                        Err(err) => {
+                            let _ = tx.send(UiEvent::AuthWindowClosed(Some(format!(
+                                "YouTube sign-in failed: {err}"
+                            ))));
+                        }
+                    }
+                    if let Some(w) = waker {
+                        w.wake();
+                    }
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(UiEvent::AuthWindowClosed(Some(err)));
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            }
+        }) {
+            self.yt_login_pending = false;
+            ctx.toast(Some(Icon::Warning), e);
+        } else {
+            ctx.toast(
+                Some(Icon::Info),
+                "Sign in with your Google account in the popup window",
+            );
+        }
+    }
+
+    pub fn trigger_spotify_login(&mut self, ctx: &mut Context) {
+        if self.spotify_login_pending {
+            ctx.toast(Some(Icon::Info), "Spotify sign-in window is already open");
+            return;
+        }
+        self.spotify_login_pending = true;
+        let db = self.db.clone();
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        let waker = ctx.waker();
+        let rt_handle = self.runtime.handle().clone();
+
+        if let Err(e) = auth_window::open_spotify_login_window(move |res| match res {
+            Ok(sess) => {
+                rt_handle.spawn(async move {
+                    match spotify::spotify_connect_sp_dc(&db, &http, &sess.sp_dc).await {
+                        Ok(status) => {
+                            let _ = tx.send(UiEvent::SpotifyConnected(status));
+                        }
+                        Err(err) => {
+                            let _ = tx.send(UiEvent::AuthWindowClosed(Some(format!(
+                                "Spotify sign-in failed: {err}"
+                            ))));
+                        }
+                    }
+                    if let Some(w) = waker {
+                        w.wake();
+                    }
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(UiEvent::AuthWindowClosed(Some(err)));
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            }
+        }) {
+            self.spotify_login_pending = false;
+            ctx.toast(Some(Icon::Warning), e);
+        } else {
+            ctx.toast(
+                Some(Icon::Info),
+                "Sign in with Spotify in the popup window",
+            );
+        }
+    }
+
     pub fn trigger_swap_source_search(&mut self, ctx: &Context) {
         let Some(tr) = self.current_track.clone() else {
             return;
@@ -1208,11 +1325,32 @@ impl AetherApp {
                     );
                 }
                 UiEvent::SpotifyConnected(status) => {
+                    self.spotify_login_pending = false;
                     self.spotify_status = status;
                     self.sp_dc_input.clear();
                     ctx.toast(Some(Icon::Check), "Connected to Spotify!");
                     self.trigger_home_fetch(ctx);
                     self.trigger_spotify_sync(ctx);
+                }
+                UiEvent::YtmConnected(status) => {
+                    self.yt_login_pending = false;
+                    let name = status
+                        .account_name
+                        .clone()
+                        .unwrap_or_else(|| "YouTube".to_string());
+                    self.ytm_status = status;
+                    self.last_error = None;
+                    ctx.toast(Some(Icon::Check), format!("Signed in to YouTube as {name}"));
+                    if let Some(tr) = self.retry_track_after_yt_login.take() {
+                        self.start_playing_track(ctx, tr);
+                    }
+                }
+                UiEvent::AuthWindowClosed(msg) => {
+                    self.yt_login_pending = false;
+                    self.spotify_login_pending = false;
+                    if let Some(m) = msg {
+                        ctx.toast(Some(Icon::Info), m);
+                    }
                 }
                 UiEvent::Toast { icon, message } => {
                     ctx.toast(icon, message);

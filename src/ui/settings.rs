@@ -10,6 +10,7 @@ use rust_glass::prelude::*;
 use crate::models::{AudioEffect, EqPreset, NormalizationMode, EQ_FREQS_12};
 use crate::spotify;
 use crate::state::{AetherApp, Route, SettingsTab};
+use crate::ytm;
 
 pub fn show(app: &mut AetherApp, ui: &mut Ui, frame_info: &FrameInfo) {
     ui.heading("Settings");
@@ -621,6 +622,59 @@ fn tab_local_files(app: &mut AetherApp, ui: &mut Ui) {
 }
 
 fn tab_connections(app: &mut AetherApp, ui: &mut Ui) {
+    section(ui, "YouTube Account (Audio Playback & VPN Anti-Bot)", |ui| {
+        if app.ytm_status.connected {
+            let mut who = app
+                .ytm_status
+                .account_name
+                .clone()
+                .unwrap_or_else(|| "Google Account".to_string());
+            if let Some(ref handle) = app.ytm_status.handle {
+                if !handle.is_empty() {
+                    who.push_str(&format!(" ({handle})"));
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.strong(&format!("Connected as {who}"));
+                ui.spacer();
+                if ui
+                    .add(Button::new("Reconnect").icon(Icon::Link).small())
+                    .clicked()
+                {
+                    app.trigger_youtube_login(ui.ctx);
+                }
+                if ui
+                    .add(Button::new("Disconnect").tinted(Color::RED).small())
+                    .clicked()
+                {
+                    let _ = ytm::ytm_disconnect(&app.db);
+                    app.ytm_status = ytm::ytm_get_status(&app.db).unwrap_or_default();
+                    ui.ctx.toast(Some(Icon::Info), "Disconnected YouTube session");
+                }
+            });
+            ui.space(4.0);
+            ui.caption("Signed-in YouTube session is active for both InnerTube & yt-dlp audio streaming.");
+        } else {
+            ui.secondary(
+                "Sign in with your Google / YouTube account in a dedicated native popup window to fix HTTP 403 and VPN 'Sign in to confirm you're not a bot' errors.",
+            );
+            ui.space(6.0);
+            let lbl = if app.yt_login_pending {
+                "Waiting for Google Sign-In..."
+            } else {
+                "Sign in with YouTube"
+            };
+            if ui
+                .add(Button::new(lbl).icon(Icon::Play).prominent())
+                .clicked()
+            {
+                app.trigger_youtube_login(ui.ctx);
+            }
+        }
+    });
+
+    ui.space(12.0);
+
     section(ui, "Spotify Account & Library Sync", |ui| {
         if app.spotify_status.connected {
             ui.horizontal(|ui| {
@@ -635,6 +689,9 @@ fn tab_connections(app: &mut AetherApp, ui: &mut Ui) {
                 if ui.add(Button::new("Sync Now").icon(Icon::Flash).prominent().small()).clicked() {
                     app.trigger_spotify_sync(ui.ctx);
                 }
+                if ui.add(Button::new("Reconnect").small()).clicked() {
+                    app.trigger_spotify_login(ui.ctx);
+                }
                 if ui.add(Button::new("Disconnect").tinted(Color::RED).small()).clicked() {
                     let _ = spotify::spotify_disconnect(&app.db);
                     app.spotify_status = spotify::spotify_get_status(&app.db).unwrap_or_default();
@@ -642,7 +699,19 @@ fn tab_connections(app: &mut AetherApp, ui: &mut Ui) {
                 }
             });
         } else {
-            ui.secondary("Sign in cleanly via your Spotify Web Player sp_dc cookie (zero DPAPI scraping).");
+            ui.secondary("Sign in cleanly via popup window or paste your Spotify Web Player sp_dc cookie.");
+            ui.space(6.0);
+            let lbl = if app.spotify_login_pending {
+                "Waiting for Spotify Sign-In..."
+            } else {
+                "Sign in with Spotify"
+            };
+            if ui
+                .add(Button::new(lbl).icon(Icon::User).prominent())
+                .clicked()
+            {
+                app.trigger_spotify_login(ui.ctx);
+            }
         }
 
         ui.space(6.0);
@@ -650,10 +719,10 @@ fn tab_connections(app: &mut AetherApp, ui: &mut Ui) {
             ui.add(
                 TextEdit::new(&mut app.sp_dc_input)
                     .password()
-                    .hint("Paste Spotify sp_dc cookie to connect or refresh...")
+                    .hint("Or paste Spotify sp_dc cookie directly...")
                     .width((ui.available_width() - 140.0).max(180.0)),
             );
-            if ui.prominent_button("Connect sp_dc").clicked() && !app.sp_dc_input.trim().is_empty() {
+            if ui.button("Connect sp_dc").clicked() && !app.sp_dc_input.trim().is_empty() {
                 let val = app.sp_dc_input.clone();
                 app.trigger_connect_sp_dc(ui.ctx, val);
             }
@@ -676,9 +745,9 @@ fn tab_connections(app: &mut AetherApp, ui: &mut Ui) {
 
     ui.space(12.0);
 
-    section(ui, "YouTube Audio Cookies (VPN Anti-Bot Fix)", |ui| {
+    section(ui, "Manual YouTube Cookies (Optional Fallback)", |ui| {
         ui.secondary(
-            "If your VPN triggers 'Sign in to confirm you're not a bot' on YouTube streams, provide a Netscape cookies.txt path OR paste your YouTube Cookie header below.",
+            "Only needed if you prefer importing an external Netscape cookies.txt or raw Cookie header manually instead of using 'Sign in with YouTube' above.",
         );
         ui.space(6.0);
         ui.caption("Path to YouTube cookies.txt file:");

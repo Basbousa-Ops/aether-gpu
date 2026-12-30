@@ -255,6 +255,14 @@ pub struct SpotifyAuthStatus {
     pub avatar_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct YtmAuthStatus {
+    pub connected: bool,
+    pub account_name: Option<String>,
+    pub handle: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RepeatMode {
     #[default]

@@ -362,7 +362,7 @@ fn render_top_toolbar(app: &mut AetherApp, ctx: &mut Context, rect: Rect) {
                 }
 
                 // Global Search Field
-                let search_w = (ui.available_width() - 210.0).clamp(140.0, 420.0);
+                let search_w = (ui.available_width() - 315.0).clamp(120.0, 380.0);
                 let sr = ui.add(
                     TextEdit::new(&mut app.global_search)
                         .search()
@@ -391,6 +391,38 @@ fn render_top_toolbar(app: &mut AetherApp, ctx: &mut Context, rect: Rect) {
                         .clicked()
                     {
                         app.speed_popup_open = true;
+                    }
+                }
+
+                // YouTube Sign-In / Connected Pill
+                if app.ytm_status.connected {
+                    let yt_tip = format!(
+                        "YouTube connected as {} (click to manage)",
+                        app.ytm_status.account_name.as_deref().unwrap_or("Google")
+                    );
+                    if ui
+                        .add(Button::new("YT").icon(Icon::Check).tinted(Color::GREEN).small())
+                        .on_hover_text(ui, &yt_tip)
+                        .clicked()
+                    {
+                        app.settings_tab = SettingsTab::Connections;
+                        app.navigate(ui.ctx, Route::Settings);
+                    }
+                } else {
+                    let lbl = if app.yt_login_pending {
+                        "Signing in..."
+                    } else {
+                        "Sign in YT"
+                    };
+                    if ui
+                        .add(Button::new(lbl).icon(Icon::Play).tinted(Color::RED).small())
+                        .on_hover_text(
+                            ui,
+                            "Sign in with your Google / YouTube account to unlock VPN playback & prevent HTTP 403",
+                        )
+                        .clicked()
+                    {
+                        app.trigger_youtube_login(ui.ctx);
                     }
                 }
 
