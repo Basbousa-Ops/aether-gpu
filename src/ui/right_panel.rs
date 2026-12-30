@@ -65,22 +65,29 @@ pub fn show_lyrics_panel(app: &mut AetherApp, ui: &mut Ui, expanded: bool) {
 
     let is_synced = lyr.sync_type == "word" || lyr.sync_type == "line";
 
-    // Top Lyrics Utility Bar (Provider badge + Sync status + ±100ms Offset + Fill toggle)
+    // Top Lyrics Utility Bar (Provider badge + Sync status + ±100ms Offset)
     ui.horizontal(|ui| {
-        let sync_tag = match lyr.sync_type.as_str() {
-            "word" => "Word-Synced",
-            "line" => "Synced",
-            "instrumental" => "Instrumental",
-            _ => "Plain (Unsynced)",
+        let short_prov = match lyr.provider.as_str() {
+            p if p.contains("spotify") => "Spotify",
+            p if p.contains("lrclib") => "LRCLIB",
+            p if p.contains("netease") => "NetEase",
+            p if p.contains("ytm") => "YTM",
+            other => other,
         };
-        ui.caption(&format!("{} • {}", lyr.provider.to_uppercase(), sync_tag));
+        let sync_tag = match lyr.sync_type.as_str() {
+            "word" => "Word",
+            "line" => "Synced",
+            "instrumental" => "Inst.",
+            _ => "Plain",
+        };
+        ui.caption(&format!("{short_prov} • {sync_tag}"));
         ui.spacer();
         if is_synced {
-            if ui.add(Button::new("-100ms").small().plain()).clicked() {
+            if ui.add(Button::new("-100").small().plain()).clicked() {
                 adjust_lyrics_offset(app, -100);
             }
             ui.caption(&format!("{:+}ms", lyr.offset_ms));
-            if ui.add(Button::new("+100ms").small().plain()).clicked() {
+            if ui.add(Button::new("+100").small().plain()).clicked() {
                 adjust_lyrics_offset(app, 100);
             }
         }

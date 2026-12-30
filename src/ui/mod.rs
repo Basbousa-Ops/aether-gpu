@@ -1028,16 +1028,40 @@ fn render_player_dock(app: &mut AetherApp, ctx: &mut Context, rect: Rect) {
                     app.sync_dsp_to_engine();
                 }
 
-                if ui
-                    .add(
-                        Slider::new(&mut app.dsp.volume, 0.0..=1.0)
-                            .width(74.0)
-                            .tint(pal.accent),
-                    )
-                    .changed()
+                // Sleek custom horizontal volume bar (matches seekbar cleanly!)
+                let vol_r = ui.allocate_response(vec2(82.0, 22.0), Sense::Drag);
+                if vol_r.hovered || vol_r.held {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                if (vol_r.pressed || vol_r.held)
+                    && let Some(pt) = vol_r.pointer
                 {
+                    let f = ((pt.x - vol_r.rect.min.x) / vol_r.rect.width().max(1.0)).clamp(0.0, 1.0);
+                    app.dsp.volume = f;
                     app.dsp.muted = false;
                     app.sync_dsp_to_engine();
+                }
+                {
+                    let mut p = ui.painter();
+                    let cy = vol_r.rect.center().y;
+                    let rail = Rect {
+                        min: vec2(vol_r.rect.min.x, cy - 2.2),
+                        max: vec2(vol_r.rect.max.x, cy + 2.2),
+                    };
+                    p.fill(rail, Corner::Capsule, Color::white(0.18));
+                    let effective = if app.dsp.muted { 0.0 } else { app.dsp.volume.clamp(0.0, 1.0) };
+                    let fw = (rail.width() * effective).max(2.0);
+                    p.fill(
+                        Rect::from_min_size(rail.min, vec2(fw, rail.height())),
+                        Corner::Capsule,
+                        pal.accent,
+                    );
+                    let knob_sz = if vol_r.hovered || vol_r.held { 11.0 } else { 8.0 };
+                    p.fill(
+                        Rect::from_center_size(vec2(rail.min.x + fw, cy), Vec2::splat(knob_sz)),
+                        Corner::Capsule,
+                        Color::WHITE,
+                    );
                 }
 
                 if ui
@@ -1102,7 +1126,7 @@ fn render_player_dock(app: &mut AetherApp, ctx: &mut Context, rect: Rect) {
                         app.save_loopy();
                     }
 
-                    if ui.add(Button::new("+ Skip 10s Zone").icon(Icon::Plus).small()).clicked() {
+                    if ui.add(Button::new("Skip 10s Zone").icon(Icon::Plus).small()).clicked() {
                         app.add_skip_zone_at_current();
                     }
 
@@ -1128,9 +1152,16 @@ fn render_player_dock(app: &mut AetherApp, ctx: &mut Context, rect: Rect) {
 fn render_modals(app: &mut AetherApp, ctx: &mut Context) {
     // 1. Speed & Slowed/Nightcore Pitch Modal
     let mut speed_open = app.speed_popup_open;
+    let mut close_speed = false;
     modal(ctx, Id::new("speed_modal"), &mut speed_open, 380.0, |ui| {
         let mut changed = false;
-        ui.subheading("Playback Speed & Pitch");
+        ui.horizontal(|ui| {
+            ui.subheading("Playback Speed & Pitch");
+            ui.spacer();
+            if ui.add(Button::icon_only(Icon::Close).plain().small()).clicked() {
+                close_speed = true;
+            }
+        });
         ui.secondary("Turn Preserve Pitch OFF for smooth Slowed + Reverb or Nightcore!");
         ui.space(8.0);
 
@@ -1195,13 +1226,19 @@ fn render_modals(app: &mut AetherApp, ctx: &mut Context) {
             app.sync_dsp_to_engine();
         }
     });
-    app.speed_popup_open = speed_open;
+    app.speed_popup_open = speed_open && !close_speed;
 
     // 2. `...` Overglow-style More Controls Modal
     let mut more_open = app.more_popup_open;
     let mut close_more = false;
     modal(ctx, Id::new("more_controls_modal"), &mut more_open, 360.0, |ui| {
-        ui.subheading("More Controls");
+        ui.horizontal(|ui| {
+            ui.subheading("More Controls");
+            ui.spacer();
+            if ui.add(Button::icon_only(Icon::Close).plain().small()).clicked() {
+                close_more = true;
+            }
+        });
         ui.space(6.0);
 
         let is_8d = app.dsp.effect == AudioEffect::Sound8D;
@@ -1347,13 +1384,22 @@ fn render_modals(app: &mut AetherApp, ctx: &mut Context) {
 fn handle_shortcuts(app: &mut AetherApp, ctx: &mut Context) {
     let mods = ctx.input.modifiers;
 
-    // Escape exits Expanded / Cinema / Popovers
-    if ctx.input.take_key(Key::Escape) {
-        if app.cinema_mode || app.expanded_open {
-            app.cinema_mode = false;
-            app.expanded_open = false;
-            return;
-        }
+    // Escape exits Expanded / Cinema / open modals cleanly
+    if (app.cinema_mode
+        || app.expanded_open
+        || app.speed_popup_open
+        || app.more_popup_open
+        || app.swap_modal_open
+        || app.new_playlist_modal)
+        && ctx.input.take_key(Key::Escape)
+    {
+        app.cinema_mode = false;
+        app.expanded_open = false;
+        app.speed_popup_open = false;
+        app.more_popup_open = false;
+        app.swap_modal_open = false;
+        app.new_playlist_modal = false;
+        return;
     }
 
     // Global command shortcuts work anywhere

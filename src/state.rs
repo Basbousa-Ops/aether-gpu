@@ -780,7 +780,8 @@ impl AetherApp {
         let waker = ctx.waker();
         self.runtime.spawn(async move {
             match spotify::spotify_sync_library(&db, &http).await {
-                Ok(playlists) => {
+                Ok(synced) => {
+                    let playlists = db.get_playlists().unwrap_or(synced);
                     let favorites = db.get_favorites().unwrap_or_default();
                     let status = spotify::spotify_get_status(&db).unwrap_or_default();
                     let _ = tx.send(UiEvent::SpotifySynced {
@@ -1123,9 +1124,13 @@ impl AetherApp {
                 } => {
                     self.syncing_spotify = false;
                     self.spotify_status = status;
-                    self.playlists = playlists;
-                    self.favorite_ids = favorites.iter().map(|t| t.id.clone()).collect();
-                    self.favorites = favorites;
+                    if !playlists.is_empty() {
+                        self.playlists = playlists;
+                    }
+                    if !favorites.is_empty() {
+                        self.favorite_ids = favorites.iter().map(|t| t.id.clone()).collect();
+                        self.favorites = favorites;
+                    }
                     ctx.toast(Some(Icon::Check), "Spotify library synced");
                 }
                 UiEvent::HomeLoaded(sections) => {

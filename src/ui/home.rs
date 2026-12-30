@@ -324,7 +324,7 @@ fn inline_afterglow_card(app: &mut AetherApp, ui: &mut Ui, pal: crate::themes::P
         &format!("{today_m}m today  •  {week_m}m 7d  •  {streak}d streak"),
         &TextStyle::new(13.0).weight(Weight::Semibold).truncate((w - 28.0).max(60.0)),
     );
-    let cta_l = ui.layout_text("Open 6-slide Story Deck ->", &TextStyle::new(11.5));
+    let cta_l = ui.layout_text("Open 6-slide Story Deck →", &TextStyle::new(11.5));
 
     {
         let mut p = ui.painter();

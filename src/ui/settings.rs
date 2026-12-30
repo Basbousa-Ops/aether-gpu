@@ -16,34 +16,37 @@ pub fn show(app: &mut AetherApp, ui: &mut Ui, frame_info: &FrameInfo) {
     ui.space(8.0);
 
     let total_w = ui.available_width();
-    let nav_w = 200.0;
+    let nav_w = 196.0;
     let body_w = (total_w - nav_w - 20.0).max(320.0);
 
-    ui.horizontal(|ui| {
-        // Left Settings Tab Rail
-        ui.vertical(nav_w, |ui| {
-            let items: Vec<(Icon, &str)> = SettingsTab::ALL.iter().map(|(_, ic, lbl)| (*ic, *lbl)).collect();
-            let mut sel = SettingsTab::ALL
-                .iter()
-                .position(|(t, _, _)| *t == app.settings_tab)
-                .unwrap_or(0);
-            if nav_list(ui, &mut sel, &items) {
-                app.settings_tab = SettingsTab::ALL[sel].0;
-            }
-        });
+    // Top-aligned 2-column Settings layout (nav rail pinned to top!)
+    let top_y = ui.cursor.y;
+    let left_x = ui.cursor.x;
+    let nav_rect = rect(left_x, top_y, nav_w, 420.0);
+    let body_rect = rect(left_x + nav_w + 20.0, top_y, body_w, 1200.0);
 
-        // Right Settings Content Column
-        ui.vertical(body_w, |ui| match app.settings_tab {
-            SettingsTab::General => tab_general(app, ui),
-            SettingsTab::Playback => tab_playback(app, ui),
-            SettingsTab::Equalizer => tab_equalizer(app, ui),
-            SettingsTab::Lyrics => tab_lyrics(app, ui),
-            SettingsTab::Appearance => tab_appearance(app, ui),
-            SettingsTab::Performance => tab_performance(app, ui, frame_info),
-            SettingsTab::LocalFiles => tab_local_files(app, ui),
-            SettingsTab::Connections => tab_connections(app, ui),
-        });
+    ui.in_rect("settings_nav", nav_rect, |ui| {
+        let items: Vec<(Icon, &str)> = SettingsTab::ALL.iter().map(|(_, ic, lbl)| (*ic, *lbl)).collect();
+        let mut sel = SettingsTab::ALL
+            .iter()
+            .position(|(t, _, _)| *t == app.settings_tab)
+            .unwrap_or(0);
+        if nav_list(ui, &mut sel, &items) {
+            app.settings_tab = SettingsTab::ALL[sel].0;
+        }
     });
+
+    let (_, used_body) = ui.in_rect_sized("settings_body", body_rect, |ui| match app.settings_tab {
+        SettingsTab::General => tab_general(app, ui),
+        SettingsTab::Playback => tab_playback(app, ui),
+        SettingsTab::Equalizer => tab_equalizer(app, ui),
+        SettingsTab::Lyrics => tab_lyrics(app, ui),
+        SettingsTab::Appearance => tab_appearance(app, ui),
+        SettingsTab::Performance => tab_performance(app, ui, frame_info),
+        SettingsTab::LocalFiles => tab_local_files(app, ui),
+        SettingsTab::Connections => tab_connections(app, ui),
+    });
+    ui.allocate(vec2(total_w, used_body.y.max(400.0)));
 }
 
 fn tab_general(app: &mut AetherApp, ui: &mut Ui) {
@@ -110,7 +113,7 @@ fn tab_playback(app: &mut AetherApp, ui: &mut Ui) {
         });
 
         let mut is_8d = app.dsp.effect == AudioEffect::Sound8D;
-        SettingsRow::new("8D sound (circles your head, best with headphones)")
+        SettingsRow::new("8D sound")
             .icon(Icon::Layers, Color::PURPLE)
             .show(ui, |ui| {
                 if ui.add(Toggle::new(&mut is_8d)).changed() {
@@ -118,14 +121,16 @@ fn tab_playback(app: &mut AetherApp, ui: &mut Ui) {
                     dsp_changed = true;
                 }
             });
+        ui.caption("The music circles your head, best with headphones.");
 
-        SettingsRow::new("Automatic 8D speed (slower in calm, faster in loud)")
+        SettingsRow::new("Automatic 8D speed")
             .icon(Icon::Flash, Color::INDIGO)
             .show(ui, |ui| {
                 if ui.add(Toggle::new(&mut app.dsp.eight_d_auto_speed)).changed() {
                     dsp_changed = true;
                 }
             });
+        ui.caption("Slower in calm passages, faster in energetic drops.");
 
         let mut norm_on = app.dsp.normalization != NormalizationMode::Off;
         SettingsRow::new("Normalize volume")
@@ -153,9 +158,9 @@ fn tab_playback(app: &mut AetherApp, ui: &mut Ui) {
             }
         });
 
-        SettingsRow::new("Audio output (WASAPI)").icon(Icon::Music, Color::TEAL).show(ui, |ui| {
+        SettingsRow::new("Audio output").icon(Icon::Music, Color::TEAL).show(ui, |ui| {
             let opts: Vec<&str> = app.output_devices.iter().map(|s| s.as_str()).collect();
-            if ComboBox::new(&mut app.selected_device_idx, &opts).width(240.0).show(ui) {
+            if ComboBox::new(&mut app.selected_device_idx, &opts).width(210.0).show(ui) {
                 let picked = app.output_devices.get(app.selected_device_idx).cloned();
                 app.audio.set_output_device(picked.clone());
                 ui.ctx.toast(
@@ -207,13 +212,14 @@ fn tab_playback(app: &mut AetherApp, ui: &mut Ui) {
                 dsp_changed = true;
             }
         });
-        SettingsRow::new("Preserve Vocal Pitch (OFF = Slowed / Nightcore)")
+        SettingsRow::new("Preserve Vocal Pitch")
             .icon(Icon::Mic, Color::PINK)
             .show(ui, |ui| {
                 if ui.add(Toggle::new(&mut app.dsp.preserve_pitch)).changed() {
                     dsp_changed = true;
                 }
             });
+        ui.caption("Turn OFF for authentic Slowed + Reverb and Nightcore pitch shifting.");
     });
 
     if dsp_changed {
