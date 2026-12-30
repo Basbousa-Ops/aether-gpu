@@ -113,7 +113,7 @@ fn main() -> Result<(), String> {
 
     let app = AetherApp::new()?;
     let options = Options {
-        title: "Aether GPU".into(),
+        title: "Aether".into(),
         size: (1320.0, 820.0),
         min_size: Some((860.0, 560.0)),
         vsync: true,

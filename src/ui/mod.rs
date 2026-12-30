@@ -312,148 +312,151 @@ fn render_center_route(app: &mut AetherApp, ui: &mut Ui, info: &FrameInfo) {
     }
 }
 
-// ─── Floating Top Glass Toolbar ───────────────────────────────────────────────
+// ─── Floating Top Controls (Overglow-style individual glass pills, no giant outer bar) ───
 
-fn render_top_toolbar(app: &mut AetherApp, ctx: &mut Context, rect: Rect) {
-    Panel::new("top_toolbar", rect)
-        .corner(Corner::Capsule)
-        .material(ctx.theme.regular)
-        .padding(8.0)
-        .show(ctx, |ui| {
-            let mut submit_search = false;
-            ui.row_in_rect("tb_row", rect.shrink2(vec2(10.0, 4.0)), |ui| {
-                ui.spacing = 6.0;
+fn render_top_toolbar(app: &mut AetherApp, ctx: &mut Context, bar_rect: Rect) {
+    let mut submit_search = false;
+    region(ctx, "top_toolbar_pills", bar_rect, |ui| {
+        ui.row_in_rect("tb_row", bar_rect.shrink2(vec2(4.0, 4.0)), |ui| {
+            ui.spacing = 8.0;
+
+            // Sidebar toggle pill
+            if ui
+                .add(Button::icon_only(Icon::Window).small())
+                .on_hover_text(ui, "Toggle Sidebar (Ctrl+B)")
+                .clicked()
+            {
+                app.sidebar_open = !app.sidebar_open;
+            }
+
+            // Back / Forward buttons
+            ui.add_enabled(app.can_go_back(), |ui| {
                 if ui
-                    .add(Button::icon_only(Icon::Window).plain().small())
-                    .on_hover_text(ui, "Toggle Sidebar (Ctrl+B)")
+                    .add(Button::icon_only(Icon::ChevronLeft).small())
+                    .on_hover_text(ui, "Back (Alt+Left)")
                     .clicked()
                 {
-                    app.sidebar_open = !app.sidebar_open;
+                    app.go_back(ui.ctx);
                 }
-                ui.add_enabled(app.can_go_back(), |ui| {
-                    if ui
-                        .add(Button::icon_only(Icon::ChevronLeft).plain().small())
-                        .on_hover_text(ui, "Back (Alt+Left)")
-                        .clicked()
-                    {
-                        app.go_back(ui.ctx);
-                    }
-                });
-                ui.add_enabled(app.can_go_forward(), |ui| {
-                    if ui
-                        .add(Button::icon_only(Icon::ChevronRight).plain().small())
-                        .on_hover_text(ui, "Forward (Alt+Right)")
-                        .clicked()
-                    {
-                        app.go_forward(ui.ctx);
-                    }
-                });
+            });
+            ui.add_enabled(app.can_go_forward(), |ui| {
                 if ui
-                    .add(
-                        Button::icon_only(Icon::Home)
-                            .plain()
-                            .small()
-                            .selected(app.route == Route::Home),
-                    )
-                    .on_hover_text(ui, "Home")
+                    .add(Button::icon_only(Icon::ChevronRight).small())
+                    .on_hover_text(ui, "Forward (Alt+Right)")
                     .clicked()
                 {
-                    app.navigate(ui.ctx, Route::Home);
-                }
-
-                // Global Search Field
-                let search_w = (ui.available_width() - 315.0).clamp(120.0, 380.0);
-                let sr = ui.add(
-                    TextEdit::new(&mut app.global_search)
-                        .search()
-                        .hint("Search Spotify or paste URL... (Ctrl+K)")
-                        .width(search_w),
-                );
-                if sr.focused && ui.ctx.input.take_key(Key::Enter) {
-                    submit_search = true;
-                }
-
-                ui.spacer();
-
-                // Active Audio FX / Speed indicator badges
-                if app.dsp.effect != AudioEffect::None {
-                    if ui
-                        .add(Button::new(app.dsp.effect.name()).tinted(app.current_palette.accent).small())
-                        .clicked()
-                    {
-                        app.settings_tab = SettingsTab::Equalizer;
-                        app.navigate(ui.ctx, Route::Settings);
-                    }
-                }
-                if (app.dsp.speed - 1.0).abs() > 0.01 {
-                    if ui
-                        .add(Button::new(&format!("{:.2}x", app.dsp.speed)).tinted(Color::ORANGE).small())
-                        .clicked()
-                    {
-                        app.speed_popup_open = true;
-                    }
-                }
-
-                // YouTube Sign-In / Connected Pill
-                if app.ytm_status.connected {
-                    let yt_tip = format!(
-                        "YouTube connected as {} (click to manage)",
-                        app.ytm_status.account_name.as_deref().unwrap_or("Google")
-                    );
-                    if ui
-                        .add(Button::new("YT").icon(Icon::Check).tinted(Color::GREEN).small())
-                        .on_hover_text(ui, &yt_tip)
-                        .clicked()
-                    {
-                        app.settings_tab = SettingsTab::Connections;
-                        app.navigate(ui.ctx, Route::Settings);
-                    }
-                } else {
-                    let lbl = if app.yt_login_pending {
-                        "Signing in..."
-                    } else {
-                        "Sign in YT"
-                    };
-                    if ui
-                        .add(Button::new(lbl).icon(Icon::Play).tinted(Color::RED).small())
-                        .on_hover_text(
-                            ui,
-                            "Sign in with your Google / YouTube account to unlock VPN playback & prevent HTTP 403",
-                        )
-                        .clicked()
-                    {
-                        app.trigger_youtube_login(ui.ctx);
-                    }
-                }
-
-                // Sync / Profile Pill
-                let profile_label = app
-                    .spotify_status
-                    .display_name
-                    .clone()
-                    .unwrap_or_else(|| "Sign In".to_string());
-                if ui
-                    .add(Button::new(&profile_label).icon(Icon::User).small())
-                    .clicked()
-                {
-                    if app.spotify_status.connected {
-                        app.trigger_spotify_sync(ui.ctx);
-                    } else {
-                        app.settings_tab = SettingsTab::Connections;
-                        app.navigate(ui.ctx, Route::Settings);
-                    }
+                    app.go_forward(ui.ctx);
                 }
             });
 
-            if submit_search {
-                let q = app.global_search.trim().to_string();
-                if q.contains("open.spotify.com/") || q.starts_with("spotify:") {
-                    app.trigger_import_url(ui.ctx, q);
-                } else if !q.is_empty() {
-                    app.trigger_search(ui.ctx, q);
+            // Home circular/pill button
+            if ui
+                .add(
+                    Button::icon_only(Icon::Home)
+                        .small()
+                        .selected(app.route == Route::Home),
+                )
+                .on_hover_text(ui, "Home")
+                .clicked()
+            {
+                app.navigate(ui.ctx, Route::Home);
+            }
+
+            // Floating Search pill
+            let search_w = (ui.available_width() - 250.0).clamp(160.0, 440.0);
+            let sr = ui.add(
+                TextEdit::new(&mut app.global_search)
+                    .search()
+                    .hint("Search songs, artists, or paste a link")
+                    .width(search_w),
+            );
+            if sr.focused && ui.ctx.input.take_key(Key::Enter) {
+                submit_search = true;
+            }
+
+            ui.spacer();
+
+            // Active Audio FX / Speed indicator badges
+            if app.dsp.effect != AudioEffect::None {
+                if ui
+                    .add(Button::new(app.dsp.effect.name()).tinted(app.current_palette.accent).small())
+                    .clicked()
+                {
+                    app.settings_tab = SettingsTab::Equalizer;
+                    app.navigate(ui.ctx, Route::Settings);
+                }
+            }
+            if (app.dsp.speed - 1.0).abs() > 0.01 {
+                if ui
+                    .add(Button::new(&format!("{:.2}x", app.dsp.speed)).tinted(Color::ORANGE).small())
+                    .clicked()
+                {
+                    app.speed_popup_open = true;
+                }
+            }
+
+            // YouTube Sign-In / Connected Pill
+            if app.ytm_status.connected {
+                let yt_tip = format!(
+                    "YouTube connected as {} (click to manage)",
+                    app.ytm_status.account_name.as_deref().unwrap_or("Google")
+                );
+                if ui
+                    .add(Button::new("YT").icon(Icon::Check).tinted(Color::GREEN).small())
+                    .on_hover_text(ui, &yt_tip)
+                    .clicked()
+                {
+                    app.settings_tab = SettingsTab::Connections;
+                    app.navigate(ui.ctx, Route::Settings);
+                }
+            } else {
+                let lbl = if app.yt_login_pending {
+                    "Signing in..."
+                } else {
+                    "Sign in YT"
+                };
+                if ui
+                    .add(Button::new(lbl).icon(Icon::Play).small())
+                    .on_hover_text(
+                        ui,
+                        "Sign in with your Google / YouTube account to unlock VPN playback & prevent HTTP 403",
+                    )
+                    .clicked()
+                {
+                    app.trigger_youtube_login(ui.ctx);
+                }
+            }
+
+            // Profile button
+            let profile_tip = app
+                .spotify_status
+                .display_name
+                .as_deref()
+                .map(|n| format!("Signed in as {n} — click to sync Spotify"))
+                .unwrap_or_else(|| "Connect Spotify".to_string());
+            if ui
+                .add(Button::icon_only(Icon::User).small())
+                .on_hover_text(ui, &profile_tip)
+                .clicked()
+            {
+                if app.spotify_status.connected {
+                    app.trigger_spotify_sync(ui.ctx);
+                } else {
+                    app.settings_tab = SettingsTab::Connections;
+                    app.navigate(ui.ctx, Route::Settings);
                 }
             }
         });
+    });
+
+    if submit_search {
+        let q = app.global_search.trim().to_string();
+        if q.contains("open.spotify.com/") || q.starts_with("spotify:") {
+            app.trigger_import_url(ctx, q);
+        } else if !q.is_empty() {
+            app.trigger_search(ctx, q);
+        }
+    }
 }
 
 // ─── Left Floating Liquid Glass Sidebar ───────────────────────────────────────
@@ -547,10 +550,9 @@ fn render_sidebar(app: &mut AetherApp, ctx: &mut Context, rect: Rect) {
             }
 
             // Full Sidebar Mode
-            // Brand Header
+            // Brand Header (Clean Overglow-style title, no "GPU")
             ui.horizontal(|ui| {
-                ui.styled_text("AETHER", TextStyle::new(16.0).weight(Weight::Heavy), pal.accent);
-                ui.caption("GPU");
+                ui.styled_text("Aether", TextStyle::new(17.0).weight(Weight::Bold), Color::WHITE);
                 ui.spacer();
                 if ui
                     .add(Button::icon_only(Icon::Plus).plain().small())

@@ -11,63 +11,28 @@ use crate::state::{AetherApp, Route};
 pub fn show(app: &mut AetherApp, ui: &mut Ui) {
     let pal = app.current_palette;
 
-    // 1. Greeting Header + Inline Afterglow Streak Pill
+    // 1. Overglow-style Full-Width Cinematic Hero Banner
     let hour = chrono::Local::now().hour();
-    let greeting = match hour {
+    let greeting_prefix = match hour {
         5..=11 => "Good morning",
         12..=17 => "Good afternoon",
         18..=22 => "Good evening",
         _ => "After hours",
     };
-
-    ui.horizontal(|ui| {
-        ui.vertical(320.0, |ui| {
-            ui.spacing = 2.0;
-            ui.heading(greeting);
-            let sub = if let Some(ref name) = app.spotify_status.display_name {
-                format!("Welcome back, {name} • {} liked songs ready", app.favorites.len())
-            } else {
-                format!("Aether GPU • {} tracks in library", app.favorites.len() + app.local_tracks.len())
-            };
-            ui.secondary(&sub);
-        });
-        ui.spacer();
-        if ui
-            .add(Button::new("Surprise Me").icon(Icon::Flash).prominent())
-            .clicked()
-        {
-            app.surprise_me(ui.ctx);
-        }
-        if ui
-            .add(Button::new("Themes").icon(Icon::Palette))
-            .clicked()
-        {
-            app.navigate(ui.ctx, Route::Themes);
-        }
-    });
-
-    ui.space(6.0);
-
-    // 2. Hero Split Banner: Now Playing / Showcase + Inline Afterglow Streak Mini-Card
-    let avail_w = ui.available_width();
-    if avail_w > 640.0 {
-        ui.horizontal(|ui| {
-            let left_w = (avail_w * 0.62).max(340.0);
-            let right_w = (avail_w - left_w - 14.0).max(220.0);
-
-            ui.vertical(left_w, |ui| {
-                hero_now_card(app, ui, pal);
-            });
-            ui.vertical(right_w, |ui| {
-                inline_afterglow_card(app, ui, pal);
-            });
-        });
+    let greeting_full = if let Some(ref name) = app.spotify_status.display_name {
+        format!("{greeting_prefix}, {name}")
     } else {
-        hero_now_card(app, ui, pal);
-        inline_afterglow_card(app, ui, pal);
-    }
+        greeting_prefix.to_string()
+    };
 
-    ui.space(8.0);
+    hero_overglow_banner(app, ui, pal, &greeting_full);
+
+    ui.space(12.0);
+
+    // 2. Full-Width Horizontal Listening Stats Strip (clickable -> Afterglow)
+    inline_afterglow_strip(app, ui, pal);
+
+    ui.space(12.0);
 
     // 3. Content Filter Chips (All / Music / Mixes & Playlists)
     ui.horizontal(|ui| {
@@ -79,7 +44,7 @@ pub fn show(app: &mut AetherApp, ui: &mut Ui) {
         }
     });
 
-    ui.space(6.0);
+    ui.space(8.0);
 
     // 4. Quick Picks (2-column compact jump-back-in grid from playlists & favorites)
     let quick_playlists: Vec<(String, String, String, usize)> = app
@@ -232,86 +197,146 @@ pub fn show(app: &mut AetherApp, ui: &mut Ui) {
     }
 }
 
-fn hero_now_card(app: &mut AetherApp, ui: &mut Ui, pal: crate::themes::Palette) {
+fn hero_overglow_banner(
+    app: &mut AetherApp,
+    ui: &mut Ui,
+    pal: crate::themes::Palette,
+    greeting: &str,
+) {
     let w = ui.available_width();
-    let r = ui.allocate_response(vec2(w, 138.0), Sense::Click);
-    let hov = ui.ctx.animate_bool(r.id.with("hero_h"), r.hovered, Tuning::SNAP);
-    if r.hovered {
-        ui.ctx.cursor = Cursor::Pointer;
-    }
+    let h = 216.0;
+    let banner_rect = ui.allocate(vec2(w, h));
 
-    let cur_opt = app.current_track.clone();
-    let (title, sub, meta, art_url) = if let Some(ref tr) = cur_opt {
-        let m = format!(
-            "{} • {} • {}",
-            if app.audio_snap.is_playing { "NOW PLAYING" } else { "READY TO RESUME" },
-            if tr.album.is_empty() { "Single" } else { &tr.album },
-            format_ms(tr.duration_ms)
-        );
-        (tr.title.clone(), tr.artist.clone(), m, tr.artwork_url.clone())
+    let cur_opt = app.current_track.clone().or_else(|| app.favorites.first().cloned());
+    let (track_title, track_artist, art_url, is_fav) = if let Some(ref tr) = cur_opt {
+        (
+            tr.title.clone(),
+            tr.artist.clone(),
+            tr.artwork_url.clone(),
+            app.favorite_ids.contains(&tr.id),
+        )
     } else {
         (
-            "Aether Pure-Rust GPU".to_string(),
-            "Liquid Glass Engine • WASAPI Native DSP".to_string(),
-            "PICK ANY SONG OR HIT SURPRISE ME".to_string(),
+            "Ready to listen".to_string(),
+            "Pick any song or hit Surprise me".to_string(),
             String::new(),
+            false,
         )
     };
 
     let img = app.covers.get_or_request(ui.ctx, &art_url);
-    let text_w = (w - 150.0).max(80.0);
-    let badge_l = ui.layout_text(&meta, &TextStyle::new(11.0).weight(Weight::Semibold).truncate(text_w));
-    let title_l = ui.layout_text(&title, &TextStyle::new(22.0).weight(Weight::Bold).truncate(text_w));
-    let sub_l = ui.layout_text(&sub, &TextStyle::new(14.0).truncate(text_w));
+    let text_w = (w - 230.0).max(160.0);
+    let greet_l = ui.layout_text(
+        greeting,
+        &TextStyle::new(34.0).weight(Weight::Heavy).truncate(text_w),
+    );
+    let title_l = ui.layout_text(
+        &track_title,
+        &TextStyle::new(19.0).weight(Weight::Bold).truncate(text_w),
+    );
+    let artist_l = ui.layout_text(&track_artist, &TextStyle::new(13.5).truncate(text_w));
 
+    // Paint cinematic dark gradient card + glowing circular album art on the right
     {
         let mut p = ui.painter();
         p.gradient(
-            r.rect,
-            22.0,
-            pal.accent.alpha(0.18 + hov * 0.06),
-            pal.bg_top.alpha(0.72),
-            vec2(1.0, 0.4),
+            banner_rect,
+            24.0,
+            Color::hex(0x1D1720).alpha(0.86),
+            pal.bg_top.lerp(Color::hex(0x281B24), 0.5).alpha(0.82),
+            vec2(1.0, 0.3),
         );
-        p.stroke(r.rect, 22.0, 1.0, pal.accent.alpha(0.28 + hov * 0.18));
+        p.stroke(banner_rect, 24.0, 1.0, Color::white(0.08));
 
-        let art_r = Rect::from_min_size(r.rect.min + vec2(14.0, 14.0), vec2(110.0, 110.0));
-        p.shadow(art_r.translate(vec2(0.0, 6.0)), 16.0, 18.0, Color::black(0.42));
-        p.image(art_r, 16.0, img, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+        // Subtle glowing ambient halo behind the circular artwork
+        let art_size = 138.0;
+        let art_center = vec2(banner_rect.max.x - 104.0, banner_rect.center().y + 4.0);
+        let halo_r = Rect::from_center_size(art_center, Vec2::splat(art_size + 26.0));
+        p.fill(halo_r, Corner::Capsule, pal.accent.alpha(0.18));
 
-        // Mini live equalizer bars overlay on art while playing
-        if app.audio_snap.is_playing {
-            let bx0 = art_r.min.x + 12.0;
-            let by1 = art_r.max.y - 10.0;
-            for i in 0..8 {
-                let bh = (app.audio_snap.bands[i * 3] * 26.0).max(4.0);
+        // Horizontal audio-wave ribbon bars across the center-right
+        let wave_x0 = banner_rect.min.x + 210.0;
+        let wave_x1 = art_center.x - art_size * 0.5 - 16.0;
+        if wave_x1 > wave_x0 + 40.0 {
+            let count = 28;
+            let step = (wave_x1 - wave_x0) / count as f32;
+            let mid_y = banner_rect.center().y + 6.0;
+            for i in 0..count {
+                let band = app.audio_snap.bands[i % 24];
+                let t = i as f32 / count as f32;
+                let env = (t * std::f32::consts::PI).sin();
+                let amp = (6.0 + env * 22.0 + band * 34.0).min(48.0);
+                let x = wave_x0 + i as f32 * step;
                 p.fill(
-                    rect(bx0 + i as f32 * 11.0, by1 - bh, 6.0, bh),
+                    rect(x, mid_y - amp * 0.5, (step * 0.45).max(2.0), amp),
                     Corner::Capsule,
-                    pal.accent.alpha(0.88),
+                    pal.accent.alpha(0.22 + env * 0.32),
                 );
             }
         }
 
-        let tx = art_r.max.x + 18.0;
-        p.text(vec2(tx, r.rect.min.y + 22.0), &badge_l, pal.accent);
-        p.text(vec2(tx, r.rect.min.y + 42.0), &title_l, Color::WHITE);
-        p.text(vec2(tx, r.rect.min.y + 74.0), &sub_l, Color::white(0.75));
+        // Circular album artwork with crisp glowing ring
+        let art_r = Rect::from_center_size(art_center, Vec2::splat(art_size));
+        p.shadow(art_r.translate(vec2(0.0, 6.0)), Corner::Capsule, 18.0, Color::black(0.45));
+        p.image(art_r, Corner::Capsule, img, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+        p.stroke(art_r, Corner::Capsule, 3.0, pal.accent.alpha(0.75));
+
+        // Crisp white typography on left
+        p.text(banner_rect.min + vec2(26.0, 22.0), &greet_l, Color::WHITE);
+        p.text(banner_rect.min + vec2(26.0, 74.0), &title_l, Color::WHITE);
+        p.text(banner_rect.min + vec2(26.0, 102.0), &artist_l, Color::white(0.66));
     }
 
-    if r.clicked() {
-        if cur_opt.is_some() {
-            app.expanded_open = true;
-        } else {
+    // Action Pills Row inside bottom-left of Hero Banner: [ Play ] [ Surprise me ] [ ♥ ] [ ★ Afterglow ]
+    let btn_row = Rect::from_min_size(
+        banner_rect.min + vec2(26.0, 144.0),
+        vec2((w - 220.0).max(240.0), 42.0),
+    );
+    ui.row_in_rect("hero_actions", btn_row, |ui| {
+        ui.spacing = 10.0;
+        let play_lbl = if app.audio_snap.is_playing { "Pause" } else { "Play" };
+        if ui
+            .add(Button::new(play_lbl).prominent())
+            .clicked()
+        {
+            if app.current_track.is_some() {
+                app.toggle_play_pause(ui.ctx);
+            } else if let Some(tr) = cur_opt.clone() {
+                app.play_single_track(ui.ctx, tr);
+            } else {
+                app.surprise_me(ui.ctx);
+            }
+        }
+        if ui
+            .add(Button::new("Surprise me").icon(Icon::Sparkles))
+            .clicked()
+        {
             app.surprise_me(ui.ctx);
         }
-    }
+        if let Some(ref tr) = cur_opt {
+            let heart_btn = if is_fav {
+                Button::icon_only(Icon::HeartFilled).tinted(pal.accent)
+            } else {
+                Button::icon_only(Icon::Heart).plain()
+            };
+            if ui.add(heart_btn).clicked() {
+                app.toggle_favorite(ui.ctx, tr.clone());
+            }
+        }
+        if ui
+            .add(Button::new("Afterglow").icon(Icon::Star))
+            .clicked()
+        {
+            app.afterglow_slide = 0;
+            app.navigate(ui.ctx, Route::Afterglow);
+        }
+    });
 }
 
-fn inline_afterglow_card(app: &mut AetherApp, ui: &mut Ui, pal: crate::themes::Palette) {
+fn inline_afterglow_strip(app: &mut AetherApp, ui: &mut Ui, pal: crate::themes::Palette) {
     let w = ui.available_width();
-    let r = ui.allocate_response(vec2(w, 138.0), Sense::Click);
-    let hov = ui.ctx.animate_bool(r.id.with("ag_h"), r.hovered, Tuning::SNAP);
+    let r = ui.allocate_response(vec2(w, 72.0), Sense::Click);
+    let hov = ui.ctx.animate_bool(r.id.with("ag_strip_h"), r.hovered, Tuning::SNAP);
     if r.hovered {
         ui.ctx.cursor = Cursor::Pointer;
     }
@@ -319,44 +344,50 @@ fn inline_afterglow_card(app: &mut AetherApp, ui: &mut Ui, pal: crate::themes::P
     let today_m = app.stats.today_ms / 60_000;
     let week_m = app.stats.week_ms / 60_000;
     let streak = app.stats.streak_days;
-    let label_l = ui.layout_text("AFTERGLOW RECAP", &TextStyle::new(11.0).weight(Weight::Semibold));
-    let stat_l = ui.layout_text(
-        &format!("{today_m}m today  •  {week_m}m 7d  •  {streak}d streak"),
-        &TextStyle::new(13.0).weight(Weight::Semibold).truncate((w - 28.0).max(60.0)),
-    );
-    let cta_l = ui.layout_text("Open 6-slide Story Deck →", &TextStyle::new(11.5));
+
+    let v1 = ui.layout_text(&format!("{today_m} min"), &TextStyle::new(15.5).weight(Weight::Bold));
+    let l1 = ui.layout_text("Today", &TextStyle::new(11.5));
+    let v2 = ui.layout_text(&format!("{week_m} min"), &TextStyle::new(15.5).weight(Weight::Bold));
+    let l2 = ui.layout_text("Last 7 days", &TextStyle::new(11.5));
+    let v3 = ui.layout_text(&format!("{streak}"), &TextStyle::new(15.5).weight(Weight::Bold));
+    let l3 = ui.layout_text("Days in a row", &TextStyle::new(11.5));
 
     {
         let mut p = ui.painter();
-        p.gradient(
-            r.rect,
-            22.0,
-            pal.glow2.alpha(0.20 + hov * 0.08),
-            Color::black(0.32),
-            vec2(0.0, 1.0),
-        );
-        p.stroke(r.rect, 22.0, 1.0, Color::white(0.10 + hov * 0.14));
-        p.text(r.rect.min + vec2(16.0, 14.0), &label_l, pal.accent);
-        p.text(r.rect.min + vec2(16.0, 32.0), &stat_l, Color::WHITE);
+        p.fill(r.rect, 18.0, Color::white(0.05 + hov * 0.04));
+        p.stroke(r.rect, 18.0, 1.0, Color::white(0.07 + hov * 0.08));
 
-        // 7-day sparkline mini-bars
+        let x1 = r.rect.min.x + 22.0;
+        let x2 = r.rect.min.x + (w * 0.28).max(130.0);
+        let x3 = r.rect.min.x + (w * 0.54).max(250.0);
+        let y_val = r.rect.min.y + 16.0;
+        let y_lbl = r.rect.min.y + 39.0;
+
+        p.text(vec2(x1, y_val), &v1, Color::WHITE);
+        p.text(vec2(x1, y_lbl), &l1, Color::white(0.55));
+        p.text(vec2(x2, y_val), &v2, Color::WHITE);
+        p.text(vec2(x2, y_lbl), &l2, Color::white(0.55));
+        p.text(vec2(x3, y_val), &v3, Color::WHITE);
+        p.text(vec2(x3, y_lbl), &l3, Color::white(0.55));
+
+        // Right-aligned compact 7-day mini bars
         let max_v = app
             .stats
             .daily_7d_mins
             .iter()
             .copied()
             .fold(10.0_f32, f32::max);
-        let chart_w = (w - 32.0).max(80.0);
+        let bar_w = 8.0;
         let bar_gap = 6.0;
-        let bar_w = ((chart_w - bar_gap * 6.0) / 7.0).max(8.0);
-        let base_y = r.rect.max.y - 32.0;
+        let chart_w = bar_w * 7.0 + bar_gap * 6.0;
+        let bx0 = r.rect.max.x - 22.0 - chart_w;
+        let base_y = r.rect.max.y - 16.0;
         for (i, &mins) in app.stats.daily_7d_mins.iter().enumerate() {
-            let bh = ((mins / max_v) * 42.0).max(5.0);
-            let bx = r.rect.min.x + 16.0 + i as f32 * (bar_w + bar_gap);
-            let col = if i == 6 { pal.accent } else { pal.accent.alpha(0.45) };
-            p.fill(rect(bx, base_y - bh, bar_w, bh), 4.0, col);
+            let bh = ((mins / max_v) * 38.0).max(4.0);
+            let bx = bx0 + i as f32 * (bar_w + bar_gap);
+            let col = if i == 6 { pal.accent } else { Color::white(0.24) };
+            p.fill(rect(bx, base_y - bh, bar_w, bh), 3.0, col);
         }
-        p.text(vec2(r.rect.min.x + 16.0, r.rect.max.y - 22.0), &cta_l, Color::white(0.62));
     }
 
     if r.clicked() {

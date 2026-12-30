@@ -208,19 +208,19 @@ impl GlassConfig {
     pub fn palette(&self, dynamic_song_accent: Option<Color>) -> Palette {
         match self.theme_id {
             ThemeId::FromSong => {
-                let acc = dynamic_song_accent.unwrap_or(Color::hex(0xC0ADFF));
+                let acc = dynamic_song_accent.unwrap_or(Color::hex(0xFFB4B4));
                 let (h, s, _) = acc.to_hsv();
-                let bg_top = Color::from_hsv(h, (s * 0.58).clamp(0.22, 0.55), 0.22);
-                let bg_bottom = Color::from_hsv((h + 0.04) % 1.0, (s * 0.50).clamp(0.18, 0.45), 0.08);
-                let glow2 = Color::from_hsv((h + 0.14) % 1.0, (s * 0.85).clamp(0.45, 0.90), 0.90);
+                let bg_top = Color::from_hsv(h, (s * 0.28).clamp(0.08, 0.24), 0.14);
+                let bg_bottom = Color::from_hsv((h + 0.03) % 1.0, (s * 0.22).clamp(0.06, 0.18), 0.07);
+                let glow2 = Color::from_hsv((h + 0.12) % 1.0, (s * 0.72).clamp(0.35, 0.80), 0.88);
                 Palette {
                     bg_top,
                     bg_bottom,
-                    glow: acc.alpha(0.32),
-                    glow2: glow2.alpha(0.24),
+                    glow: acc.alpha(0.24),
+                    glow2: glow2.alpha(0.18),
                     accent: acc,
                     play_bg: acc,
-                    surface_tint: bg_top.alpha(0.32),
+                    surface_tint: Color::hex(0x16141C).alpha(0.62),
                 }
             }
             ThemeId::ObsidianCyan => Palette {
@@ -405,8 +405,8 @@ impl GlassConfig {
         thick.refraction = self.refraction.clamp(0.0, 60.0);
         thick.dispersion = self.dispersion.clamp(0.0, 1.0);
         thick.rim = self.rim.clamp(0.0, 1.0);
-        thick.tint = Some(pal.surface_tint);
-        thick.tint_follow = 0.65;
+        thick.tint = Some(Color::hex(0x15131B).alpha(0.56).lerp(pal.surface_tint, 0.28));
+        thick.tint_follow = 0.22;
         ctx.theme.thick = thick;
 
         let mut regular = Material::REGULAR;
@@ -414,6 +414,8 @@ impl GlassConfig {
         regular.refraction = (self.refraction * 0.92).clamp(0.0, 54.0);
         regular.dispersion = (self.dispersion * 0.7).clamp(0.0, 0.8);
         regular.rim = self.rim.clamp(0.0, 1.0);
+        regular.tint = Some(Color::hex(0x1A1822).alpha(0.52));
+        regular.tint_follow = 0.18;
         ctx.theme.regular = regular;
 
         pal
