@@ -273,6 +273,23 @@ impl Database {
         Self::upsert_track_conn(&conn, track)
     }
 
+    pub fn get_track(&self, track_id: &str) -> Result<Option<Track>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("DB lock poisoned: {e}"))?;
+        conn.query_row(
+            "
+            SELECT id, source, title, artist, album, album_id, duration_ms,
+                   artwork_url, release_date, ytm_video_id, spotify_id,
+                   is_explicit, play_count_text
+            FROM tracks
+            WHERE id = ?1
+            ",
+            params![track_id],
+            Self::row_to_track,
+        )
+        .optional()
+        .map_err(|e| format!("Failed to query track {track_id}: {e}"))
+    }
+
     pub fn update_track_release_date(&self, track_id: &str, release_date: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| format!("DB lock poisoned: {e}"))?;
         let now = Utc::now().to_rfc3339();

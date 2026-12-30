@@ -295,7 +295,7 @@ fn render_center_route(app: &mut AetherApp, ui: &mut Ui, info: &FrameInfo) {
                         can_save_to_library: !already_saved,
                         is_local_files: false,
                     },
-                    &pl.tracks,
+                    &pl.tracks.clone(),
                     Some(pl),
                 );
             } else {

@@ -2,7 +2,6 @@
 //! and Tokio <-> `rust-glass` Waker event bridge.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -816,7 +815,7 @@ impl AetherApp {
         let tx = self.tx.clone();
         let waker = ctx.waker();
         self.runtime.spawn(async move {
-            match spotify::spotify_search_all(&db, &http, &q).await {
+            match spotify::spotify_search_all(&db, &http, &q, "all").await {
                 Ok(results) => {
                     let _ = tx.send(UiEvent::SearchLoaded { query: q, results });
                 }
@@ -894,8 +893,8 @@ impl AetherApp {
     }
 
     pub fn trigger_save_entity_to_library(&mut self, ctx: &Context, uri: String, playlist: Option<Playlist>) {
-        if let Some(pl) = playlist {
-            if let Ok(saved) = self.db.upsert_playlist_with_tracks(&pl) {
+        if let Some(ref pl) = playlist {
+            if let Ok(saved) = self.db.upsert_playlist_with_tracks(pl) {
                 if !self.playlists.iter().any(|p| p.id == saved.id) {
                     self.playlists.insert(0, saved);
                 }
@@ -906,7 +905,12 @@ impl AetherApp {
         let tx = self.tx.clone();
         let waker = ctx.waker();
         self.runtime.spawn(async move {
-            match spotify::spotify_save_to_library(&db, &http, &uri).await {
+            let res = if let Some(pl) = playlist {
+                spotify::spotify_save_to_library(&db, &http, pl).await.map(|_| ())
+            } else {
+                spotify::spotify_follow_uri(&db, &http, &uri).await
+            };
+            match res {
                 Ok(()) => {
                     let _ = tx.send(UiEvent::Toast {
                         icon: Some(Icon::Check),
@@ -1038,7 +1042,7 @@ impl AetherApp {
         self.start_playing_track(ctx, cur);
     }
 
-    pub fn trigger_cache_playlist_offline(&mut self, ctx: &Context, name: String, tracks: Vec<Track>) {
+    pub fn trigger_cache_playlist_offline(&mut self, ctx: &mut Context, name: String, tracks: Vec<Track>) {
         let total = tracks.len();
         if total == 0 {
             return;

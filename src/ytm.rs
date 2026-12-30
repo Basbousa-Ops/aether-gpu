@@ -183,53 +183,6 @@ async fn ytm_post(
         .map_err(|e| format!("YTM {endpoint} JSON decode failed: {e}"))
 }
 
-pub async fn ytm_save_browser_session(
-    db: &Database,
-    http: &Client,
-    cookies: String,
-    sapisid: String,
-) -> Result<YtmAuthStatus, String> {
-    let cookies = cookies.trim().to_string();
-    let sapisid = sapisid.trim().to_string();
-    if cookies.is_empty() || sapisid.is_empty() {
-        return Err("Missing YTM cookies or SAPISID".to_string());
-    }
-
-    let auth = YtmAuth {
-        cookies: cookies.clone(),
-        sapisid: sapisid.clone(),
-    };
-
-    let _ = db.set_setting(KEY_YTM_COOKIES, &cookies);
-    let _ = db.set_setting(KEY_YTM_SAPISID, &sapisid);
-
-    let (account_name, handle, avatar_url) = fetch_ytm_account_info(http, &auth).await;
-    let _ = db.set_setting(KEY_YTM_ACCOUNT_NAME, &account_name);
-    if let Some(ref h) = handle {
-        let _ = db.set_setting(KEY_YTM_HANDLE, h);
-    } else {
-        let _ = db.delete_setting(KEY_YTM_HANDLE);
-    }
-    if let Some(ref av) = avatar_url {
-        let _ = db.set_setting(KEY_YTM_AVATAR_URL, av);
-    } else {
-        let _ = db.delete_setting(KEY_YTM_AVATAR_URL);
-    }
-
-    tracing::info!(
-        "[YTM] Browser Connect saved Google session as '{}' (handle={:?})",
-        account_name,
-        handle
-    );
-
-    Ok(YtmAuthStatus {
-        connected: true,
-        account_name: Some(account_name),
-        handle,
-        avatar_url,
-    })
-}
-
 pub fn upscale_thumbnail(url: &str) -> String {
     if url.is_empty() {
         return String::new();

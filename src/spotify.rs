@@ -1784,6 +1784,23 @@ pub async fn spotify_save_to_library(
     Ok(saved)
 }
 
+pub async fn spotify_follow_uri(db: &Database, http: &Client, uri: &str) -> Result<(), String> {
+    if ensure_valid_access_token(db, http).await.is_ok() {
+        let _ = pathfinder_query(
+            db,
+            http,
+            "addToLibrary",
+            HASH_ADD_TO_LIBRARY,
+            json!({
+                "libraryItemUris": [uri],
+                "interactionId": Value::Null
+            }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 // ─── Real 2-Way Like / Unlike Sync on Spotify ─────────────────────────────────
 
 pub async fn spotify_toggle_like(
