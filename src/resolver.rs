@@ -1,0 +1,1009 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use once_cell::sync::Lazy;
+use regex::Regex;
+use reqwest::Client;
+use serde_json::{json, Value};
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::{MetadataOptions, StandardTagKey};
+use symphonia::core::probe::Hint;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::RwLock;
+use walkdir::WalkDir;
+
+use crate::db::{app_cache_dir, AudioMatchRecord, Database};
+use crate::models::{AudioSourceInfo, Track};
+use crate::ytm;
+
+const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const VISIONOS_UA: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const VISITOR_TTL: Duration = Duration::from_secs(7200);
+
+static VIDEO_ID_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#""videoId"\s*:\s*"([A-Za-z0-9_-]{11})""#).expect("valid videoId regex")
+});
+static VISITOR_DATA_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#""(Cg[A-Za-z0-9%_-]{15,})""#).expect("valid visitorData regex")
+});
+static PAREN_STRIP_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\s*[\(\[](?:feat\.?|ft\.?|featuring|remaster(?:ed)?[^\)\]]*|radio\s*edit|deluxe[^\)\]]*|explicit|clean|bonus\s*track)[\)\]]")
+        .expect("valid paren strip regex")
+});
+
+const VARIANT_KEYWORDS: &[&str] = &[
+    "live",
+    "remix",
+    "cover",
+    "karaoke",
+    "slowed",
+    "reverb",
+    "sped up",
+    "speed up",
+    "nightcore",
+    "instrumental",
+    "8d",
+    "acoustic",
+    "concert",
+    "mashup",
+    "tribute",
+    "piano version",
+    "orchestral",
+];
+
+#[derive(Debug, Clone)]
+pub struct ResolvedAudioFile {
+    pub path: PathBuf,
+    pub info: AudioSourceInfo,
+}
+
+pub struct AudioResolver {
+    pub http: Client,
+    pub cache_dir: PathBuf,
+    visitor_data: RwLock<Option<(String, Instant)>>,
+    yt_dlp_path: Option<PathBuf>,
+}
+
+impl AudioResolver {
+    pub fn new(http: Client) -> Self {
+        let cache_dir = app_cache_dir().join("audio");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let yt_dlp_path = find_yt_dlp();
+        if let Some(ref p) = yt_dlp_path {
+            tracing::info!("[Resolver] Found yt-dlp fallback at {}", p.display());
+        } else {
+            tracing::info!("[Resolver] InnerTube VISIONOS primary active (no local yt-dlp binary found)");
+        }
+        Self {
+            http,
+            cache_dir,
+            visitor_data: RwLock::new(None),
+            yt_dlp_path,
+        }
+    }
+
+    pub fn cached_file_for_video(&self, video_id: &str) -> Option<PathBuf> {
+        for ext in ["m4a", "mp3", "ogg", "flac", "wav"] {
+            let p = self.cache_dir.join(format!("{video_id}.{ext}"));
+            if let Ok(meta) = std::fs::metadata(&p) {
+                if meta.len() > 8192 {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn cache_size_bytes(&self) -> u64 {
+        let Ok(rd) = std::fs::read_dir(&self.cache_dir) else {
+            return 0;
+        };
+        rd.flatten()
+            .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+            .sum()
+    }
+
+    pub fn clear_cache(&self) -> Result<(), String> {
+        let Ok(rd) = std::fs::read_dir(&self.cache_dir) else {
+            return Ok(());
+        };
+        for entry in rd.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+        tracing::info!("[Resolver] Cleared offline audio cache");
+        Ok(())
+    }
+
+    pub fn prune_cache_if_needed(&self, max_mb: u64) {
+        let max_bytes = max_mb.max(128) * 1024 * 1024;
+        let Ok(rd) = std::fs::read_dir(&self.cache_dir) else {
+            return;
+        };
+        let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let m = e.metadata().ok()?;
+                let modified = m.modified().unwrap_or(std::time::UNIX_EPOCH);
+                Some((e.path(), m.len(), modified))
+            })
+            .collect();
+
+        let mut total: u64 = entries.iter().map(|e| e.1).sum();
+        if total <= max_bytes {
+            return;
+        }
+        entries.sort_by_key(|e| e.2);
+        for (path, len, _) in entries {
+            if total <= max_bytes * 85 / 100 {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
+    }
+
+    async fn get_visitor_data(&self) -> Option<String> {
+        if let Some((ref v, ts)) = *self.visitor_data.read().await {
+            if ts.elapsed() < VISITOR_TTL && !v.is_empty() {
+                return Some(v.clone());
+            }
+        }
+        let resp = self
+            .http
+            .get("https://www.youtube.com/sw.js_data")
+            .header("User-Agent", VISIONOS_UA)
+            .send()
+            .await
+            .ok()?;
+        let body = resp.text().await.ok()?;
+        let vis = VISITOR_DATA_RE
+            .captures(&body)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string())?;
+        *self.visitor_data.write().await = Some((vis.clone(), Instant::now()));
+        Some(vis)
+    }
+
+    /// Resolves any track (Local File -> Offline Cache -> Exact ISRC / YTM -> InnerTube VISIONOS / yt-dlp)
+    /// into a locally playable audio file path for pure-Rust `symphonia` decoding!
+    pub async fn resolve_playable(
+        &self,
+        db: &Database,
+        track: &Track,
+        max_cache_mb: u64,
+    ) -> Result<ResolvedAudioFile, String> {
+        // Layer 1: Native Local Audio File (<5 ms)
+        if let Some(local_p) = track.local_path() {
+            let p = PathBuf::from(local_p);
+            if p.exists() {
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("audio")
+                    .to_uppercase();
+                return Ok(ResolvedAudioFile {
+                    path: p.clone(),
+                    info: AudioSourceInfo {
+                        codec: ext,
+                        origin: "Local File".to_string(),
+                        file_path: Some(p.display().to_string()),
+                        ..Default::default()
+                    },
+                });
+            }
+            return Err(format!("Local file no longer exists: {}", p.display()));
+        }
+
+        // Layer 2: Match Spotify/YTM track -> YouTube Video ID
+        let matched = self.match_track_to_ytm(db, track).await?;
+        let vid = matched.ytm_video_id.clone();
+
+        // Check Offline Disk Cache first (<15 ms, zero network!)
+        if let Some(cached) = self.cached_file_for_video(&vid) {
+            tracing::info!(
+                "[Resolver] Offline cache HIT for '{}' -> {}",
+                track.title,
+                cached.display()
+            );
+            return Ok(ResolvedAudioFile {
+                path: cached.clone(),
+                info: AudioSourceInfo {
+                    codec: cached
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("M4A")
+                        .to_uppercase(),
+                    origin: "Offline Cache".to_string(),
+                    file_path: Some(cached.display().to_string()),
+                    ytm_video_id: Some(vid),
+                    matched_title: matched.matched_title,
+                    matched_artist: matched.matched_artist,
+                    ..Default::default()
+                },
+            });
+        }
+
+        // Optional YouTube Cookie settings (solves VPN bot-checks!)
+        let yt_cookie_header = db
+            .get_setting("yt_cookie_header")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let yt_cookies_file = db
+            .get_setting("yt_cookies_path")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+
+        let effective_cookie = yt_cookie_header.or_else(|| {
+            yt_cookies_file
+                .as_deref()
+                .and_then(parse_netscape_cookies_to_header)
+        });
+
+        // Layer 3A: Ultra-fast Native Rust InnerTube VISIONOS 1.02 (M4A/AAC itag 140 preferred)
+        match self
+            .fetch_via_innertube_visionos(&vid, effective_cookie.as_deref())
+            .await
+        {
+            Ok((stream_url, ext, bitrate_kbps)) => {
+                let target = self
+                    .download_to_cache(&vid, &ext, &stream_url, VISIONOS_UA, effective_cookie.as_deref())
+                    .await?;
+                self.prune_cache_if_needed(max_cache_mb);
+                return Ok(ResolvedAudioFile {
+                    path: target.clone(),
+                    info: AudioSourceInfo {
+                        codec: ext.to_uppercase(),
+                        bitrate_kbps,
+                        origin: "ISRC -> YT Topic (VISIONOS)".to_string(),
+                        file_path: Some(target.display().to_string()),
+                        ytm_video_id: Some(vid),
+                        matched_title: matched.matched_title,
+                        matched_artist: matched.matched_artist,
+                        ..Default::default()
+                    },
+                });
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "[Resolver] InnerTube VISIONOS failed for {} ({e}); trying yt-dlp fallback",
+                    vid
+                );
+                // Layer 3B: yt-dlp fallback (supports --cookies file seamlessly!)
+                if let Some(ref ytdlp) = self.yt_dlp_path {
+                    match self
+                        .download_via_yt_dlp(ytdlp, &vid, yt_cookies_file.as_deref())
+                        .await
+                    {
+                        Ok(path) => {
+                            self.prune_cache_if_needed(max_cache_mb);
+                            return Ok(ResolvedAudioFile {
+                                path: path.clone(),
+                                info: AudioSourceInfo {
+                                    codec: path
+                                        .extension()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("M4A")
+                                        .to_uppercase(),
+                                    bitrate_kbps: 128,
+                                    origin: "yt-dlp Fallback".to_string(),
+                                    file_path: Some(path.display().to_string()),
+                                    ytm_video_id: Some(vid),
+                                    matched_title: matched.matched_title,
+                                    matched_artist: matched.matched_artist,
+                                    ..Default::default()
+                                },
+                            });
+                        }
+                        Err(yt_err) => {
+                            return Err(format!(
+                                "{e} | yt-dlp: {yt_err}. Tip: If using a VPN, add your YouTube cookies.txt in Settings -> Connections."
+                            ));
+                        }
+                    }
+                }
+                return Err(format!(
+                    "{e}. Tip: If using a VPN, add a YouTube cookies.txt path or Cookie header in Settings -> Connections."
+                ));
+            }
+        }
+    }
+
+    async fn fetch_via_innertube_visionos(
+        &self,
+        video_id: &str,
+        cookie_header: Option<&str>,
+    ) -> Result<(String, String, u32), String> {
+        let visitor = self.get_visitor_data().await;
+        let body = json!({
+            "context": {
+                "client": {
+                    "clientName": "VISIONOS",
+                    "clientVersion": "1.02",
+                    "deviceMake": "Apple",
+                    "deviceModel": "RealityDevice17,1",
+                    "userAgent": VISIONOS_UA,
+                    "osName": "visionOS",
+                    "osVersion": "26.5.23O471",
+                    "hl": "en",
+                    "timeZone": "UTC",
+                    "utcOffsetMinutes": 0
+                }
+            },
+            "videoId": video_id,
+            "playbackContext": {
+                "contentPlaybackContext": {
+                    "html5Preference": "HTML5_PREF_WANTS"
+                }
+            },
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        });
+
+        let mut req = self
+            .http
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", VISIONOS_UA)
+            .header("X-Youtube-Client-Name", "101")
+            .header("X-Youtube-Client-Version", "1.02")
+            .header("Origin", "https://www.youtube.com");
+
+        if let Some(ref vis) = visitor {
+            req = req.header("X-Goog-Visitor-Id", vis);
+        }
+        if let Some(ck) = cookie_header {
+            req = req.header("Cookie", ck);
+        }
+
+        let resp = req
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("InnerTube VISIONOS network error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("InnerTube VISIONOS HTTP {}", resp.status()));
+        }
+
+        let data: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("InnerTube JSON error: {e}"))?;
+
+        let status = data
+            .pointer("/playabilityStatus/status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNKNOWN");
+        if status != "OK" {
+            let reason = data
+                .pointer("/playabilityStatus/reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("not playable");
+            return Err(format!("YouTube playability={status}: {reason}"));
+        }
+
+        let formats = data
+            .pointer("/streamingData/adaptiveFormats")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "Missing adaptiveFormats".to_string())?;
+
+        // Strictly prefer audio/mp4 (AAC M4A, itag 140/141/139) so pure-Rust symphonia decodes natively!
+        let mut best: Option<(u8, i64, String, String)> = None;
+        for fmt in formats {
+            let Some(raw_mime) = fmt.get("mimeType").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !raw_mime.starts_with("audio/") {
+                continue;
+            }
+            let Some(url) = fmt
+                .get("url")
+                .and_then(|v| v.as_str())
+                .filter(|u| u.starts_with("http"))
+            else {
+                continue;
+            };
+            let clean_mime = raw_mime.split(';').next().unwrap_or("").trim();
+            let itag = fmt.get("itag").and_then(|v| v.as_u64()).unwrap_or(0);
+            let tier: u8 = if itag == 141 || itag == 140 {
+                4
+            } else if clean_mime == "audio/mp4" {
+                3
+            } else if clean_mime == "audio/mpeg" {
+                2
+            } else {
+                continue; // skip WebM/Opus since symphonia decodes AAC/MP4 natively
+            };
+            let bitrate = fmt.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
+            let ext = if clean_mime == "audio/mpeg" {
+                "mp3".to_string()
+            } else {
+                "m4a".to_string()
+            };
+            let replace = match &best {
+                None => true,
+                Some((bt, bbr, _, _)) => tier > *bt || (tier == *bt && bitrate > *bbr),
+            };
+            if replace {
+                best = Some((tier, bitrate, url.to_string(), ext));
+            }
+        }
+
+        let (_, br, url, ext) = best.ok_or_else(|| "No M4A/AAC audio stream returned".to_string())?;
+        Ok((url, ext, (br / 1000).max(96) as u32))
+    }
+
+    async fn download_to_cache(
+        &self,
+        video_id: &str,
+        ext: &str,
+        url: &str,
+        ua: &str,
+        cookie_header: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let final_path = self.cache_dir.join(format!("{video_id}.{ext}"));
+        let part_path = self.cache_dir.join(format!("{video_id}.{ext}.part"));
+
+        let mut req = self.http.get(url).header("User-Agent", ua);
+        if let Some(ck) = cookie_header {
+            req = req.header("Cookie", ck);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Stream download failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Stream CDN returned HTTP {}", resp.status()));
+        }
+
+        let mut file = tokio::fs::File::create(&part_path)
+            .await
+            .map_err(|e| format!("Cache file create error: {e}"))?;
+        let mut stream = resp.bytes_stream();
+        let mut total = 0u64;
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| format!("Stream read error: {e}"))?;
+            file.write_all(&bytes)
+                .await
+                .map_err(|e| format!("Cache write error: {e}"))?;
+            total += bytes.len() as u64;
+        }
+        file.flush().await.ok();
+        drop(file);
+
+        if total < 4096 {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err("Downloaded audio stream was empty".to_string());
+        }
+
+        let _ = tokio::fs::rename(&part_path, &final_path).await;
+        tracing::info!(
+            "[Resolver] Cached {} ({:.1} MB) -> {}",
+            video_id,
+            total as f64 / (1024.0 * 1024.0),
+            final_path.display()
+        );
+        Ok(final_path)
+    }
+
+    async fn download_via_yt_dlp(
+        &self,
+        yt_dlp: &Path,
+        video_id: &str,
+        cookies_file: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let out_path = self.cache_dir.join(format!("{video_id}.m4a"));
+        let url = format!("https://www.youtube.com/watch?v={video_id}");
+        let mut cmd = tokio::process::Command::new(yt_dlp);
+        cmd.arg("--no-playlist")
+            .arg("-f")
+            .arg("bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio")
+            .arg("-o")
+            .arg(&out_path)
+            .arg("--no-warnings")
+            .arg("--quiet");
+
+        if let Some(ck) = cookies_file {
+            if Path::new(ck).exists() {
+                cmd.arg("--cookies").arg(ck);
+            }
+        }
+        cmd.arg(&url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| format!("Failed to spawn yt-dlp: {e}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("yt-dlp failed: {}", err.trim()));
+        }
+        if out_path.exists() {
+            Ok(out_path)
+        } else {
+            Err("yt-dlp finished without writing output file".to_string())
+        }
+    }
+
+    /// Exact Deezer ISRC -> Official YouTube Music `[Artist - Topic]` matcher + YTM search fallback.
+    pub async fn match_track_to_ytm(
+        &self,
+        db: &Database,
+        track: &Track,
+    ) -> Result<AudioMatchRecord, String> {
+        if let Ok(Some(saved)) = db.get_audio_match(&track.id) {
+            let dur_mismatch = !saved.is_override
+                && track.duration_ms > 0
+                && saved.duration_ms > 0
+                && (track.duration_ms - saved.duration_ms).abs() > 20_000;
+            if !dur_mismatch {
+                return Ok(saved);
+            }
+        }
+
+        if let Some(ref vid) = track.ytm_video_id {
+            if !vid.is_empty() {
+                return Ok(AudioMatchRecord {
+                    track_id: track.id.clone(),
+                    ytm_video_id: vid.clone(),
+                    matched_title: Some(track.title.clone()),
+                    matched_artist: Some(track.artist.clone()),
+                    duration_ms: track.duration_ms,
+                    is_override: false,
+                });
+            }
+        }
+
+        let primary_artist = track
+            .artist
+            .split(',')
+            .next()
+            .unwrap_or(&track.artist)
+            .trim();
+        let cleaned_title = strip_title_extras(&track.title);
+
+        if let Some(rec) = self
+            .try_match_via_deezer_isrc(track, &cleaned_title, primary_artist)
+            .await
+        {
+            let _ = db.save_audio_match(&rec);
+            return Ok(rec);
+        }
+
+        // YTM studio search fallback
+        let primary_query = format!("{cleaned_title} {primary_artist}");
+        let mut candidates = ytm::ytm_search(db, &self.http, &primary_query, "songs")
+            .await
+            .unwrap_or_default();
+
+        if candidates.is_empty() {
+            let alt = format!("{primary_artist} {cleaned_title}");
+            if let Ok(more) = ytm::ytm_search(db, &self.http, &alt, "all").await {
+                candidates.extend(more);
+            }
+        }
+
+        let best = candidates
+            .into_iter()
+            .enumerate()
+            .filter(|(_, c)| c.ytm_video_id.is_some())
+            .map(|(i, c)| (score_candidate(track, &c, i), c))
+            .max_by(|(a, _), (b, _)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+
+        let Some((_, cand)) = best else {
+            return Err(format!(
+                "No YouTube Music audio match found for '{}' by '{}'",
+                track.title, track.artist
+            ));
+        };
+
+        let vid = cand
+            .ytm_video_id
+            .clone()
+            .ok_or_else(|| "Candidate missing videoId".to_string())?;
+
+        let rec = AudioMatchRecord {
+            track_id: track.id.clone(),
+            ytm_video_id: vid,
+            matched_title: Some(cand.title),
+            matched_artist: Some(cand.artist),
+            duration_ms: cand.duration_ms,
+            is_override: false,
+        };
+        let _ = db.save_audio_match(&rec);
+        Ok(rec)
+    }
+
+    async fn try_match_via_deezer_isrc(
+        &self,
+        track: &Track,
+        cleaned_title: &str,
+        primary_artist: &str,
+    ) -> Option<AudioMatchRecord> {
+        let safe_title = cleaned_title.replace('"', " ").trim().to_string();
+        let safe_artist = primary_artist.replace('"', " ").trim().to_string();
+        if safe_title.is_empty() {
+            return None;
+        }
+        let q = if !safe_artist.is_empty() {
+            format!("track:\"{safe_title}\" artist:\"{safe_artist}\"")
+        } else {
+            format!("track:\"{safe_title}\"")
+        };
+
+        let mut cands = fetch_deezer_candidates(&self.http, &q).await;
+        if cands.is_empty() {
+            let fallback = format!("{safe_title} {safe_artist}");
+            cands = fetch_deezer_candidates(&self.http, fallback.trim()).await;
+        }
+
+        let chosen = if track.duration_ms > 0 {
+            cands
+                .into_iter()
+                .take(10)
+                .filter(|c| c.duration_ms > 0 && c.duration_ms.abs_diff(track.duration_ms) <= 15_000)
+                .min_by_key(|c| c.duration_ms.abs_diff(track.duration_ms))?
+        } else {
+            cands.into_iter().next()?
+        };
+
+        let isrc = match chosen.isrc {
+            Some(ref s) if !s.is_empty() => s.clone(),
+            _ => fetch_deezer_track_isrc(&self.http, chosen.id).await?,
+        };
+
+        let vid = search_ytm_by_isrc(&self.http, &isrc).await?;
+        tracing::info!(
+            "[ISRC] Exact official match '{}' ({}) -> {}",
+            track.title,
+            isrc,
+            vid
+        );
+
+        Some(AudioMatchRecord {
+            track_id: track.id.clone(),
+            ytm_video_id: vid,
+            matched_title: Some(if !chosen.title.is_empty() {
+                chosen.title
+            } else {
+                track.title.clone()
+            }),
+            matched_artist: Some(if !chosen.artist.is_empty() {
+                chosen.artist
+            } else {
+                track.artist.clone()
+            }),
+            duration_ms: if chosen.duration_ms > 0 {
+                chosen.duration_ms
+            } else {
+                track.duration_ms
+            },
+            is_override: false,
+        })
+    }
+}
+
+// ─── Local Audio Files Scanner ────────────────────────────────────────────────
+
+pub fn scan_local_folders(folders: &[String]) -> Vec<Track> {
+    let mut tracks = Vec::new();
+    let mut seen = HashSet::new();
+    for folder in folders {
+        let root = Path::new(folder);
+        if !root.exists() {
+            continue;
+        }
+        for entry in WalkDir::new(root)
+            .max_depth(6)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if let Some(tr) = track_from_local_path(entry.path()) {
+                if seen.insert(tr.id.clone()) {
+                    tracks.push(tr);
+                }
+            }
+        }
+    }
+    tracks.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    tracks
+}
+
+pub fn track_from_local_path(path: &Path) -> Option<Track> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "mp3" | "flac" | "m4a" | "aac" | "ogg" | "wav") {
+        return None;
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Unknown Track")
+        .trim()
+        .to_string();
+
+    let (mut title, mut artist) = if let Some((a, t)) = stem.split_once(" - ") {
+        (t.trim().to_string(), a.trim().to_string())
+    } else {
+        (stem.clone(), "Local Audio".to_string())
+    };
+    let mut album = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("Local Files")
+        .to_string();
+    let mut duration_ms = 0i64;
+    let mut release_date: Option<String> = None;
+
+    if let Ok(file) = std::fs::File::open(path) {
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut hint = Hint::new();
+        hint.with_extension(&ext);
+        if let Ok(mut probed) = symphonia::default::get_probe().format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        ) {
+            if let Some(tr) = probed.format.default_track() {
+                if let (Some(n_frames), Some(tb)) = (tr.codec_params.n_frames, tr.codec_params.time_base) {
+                    let time = tb.calc_time(n_frames);
+                    duration_ms = (time.seconds as i64) * 1000 + (time.frac * 1000.0) as i64;
+                }
+            }
+            let mut apply_rev = |rev: &symphonia::core::meta::MetadataRevision| {
+                for tag in rev.tags() {
+                    let val = tag.value.to_string();
+                    if val.trim().is_empty() {
+                        continue;
+                    }
+                    match tag.std_key {
+                        Some(StandardTagKey::TrackTitle) => title = val.trim().to_string(),
+                        Some(StandardTagKey::Artist) | Some(StandardTagKey::AlbumArtist) => {
+                            artist = val.trim().to_string()
+                        }
+                        Some(StandardTagKey::Album) => album = val.trim().to_string(),
+                        Some(StandardTagKey::Date) => release_date = Some(val.trim().to_string()),
+                        _ => {}
+                    }
+                }
+            };
+            if let Some(meta) = probed.metadata.get() {
+                if let Some(rev) = meta.current() {
+                    apply_rev(rev);
+                }
+            }
+            if let Some(rev) = probed.format.metadata().current() {
+                apply_rev(rev);
+            }
+        }
+    }
+
+    Some(Track {
+        id: format!("local:{}", path.display()),
+        source: "local".to_string(),
+        title,
+        artist,
+        album,
+        album_id: None,
+        duration_ms,
+        artwork_url: String::new(),
+        release_date,
+        added_at: None,
+        ytm_video_id: None,
+        spotify_id: None,
+        is_explicit: false,
+        play_count_text: Some(ext.to_uppercase()),
+    })
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct DeezerCandidate {
+    id: u64,
+    title: String,
+    artist: String,
+    duration_ms: i64,
+    isrc: Option<String>,
+}
+
+async fn fetch_deezer_candidates(http: &Client, query: &str) -> Vec<DeezerCandidate> {
+    let url = format!(
+        "https://api.deezer.com/search?q={}&limit=10",
+        urlencoding::encode(query)
+    );
+    let Ok(resp) = http.get(&url).header("User-Agent", BROWSER_UA).send().await else {
+        return Vec::new();
+    };
+    let Ok(data) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let Some(arr) = data.get("data").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let id = item.get("id")?.as_u64()?;
+            let title = item.get("title")?.as_str().unwrap_or("").to_string();
+            let artist = item
+                .pointer("/artist/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let dur_s = item.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
+            let isrc = item
+                .get("isrc")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            Some(DeezerCandidate {
+                id,
+                title,
+                artist,
+                duration_ms: dur_s * 1000,
+                isrc,
+            })
+        })
+        .collect()
+}
+
+async fn fetch_deezer_track_isrc(http: &Client, id: u64) -> Option<String> {
+    let url = format!("https://api.deezer.com/track/{id}");
+    let resp = http.get(&url).header("User-Agent", BROWSER_UA).send().await.ok()?;
+    let data: Value = resp.json().await.ok()?;
+    data.get("isrc")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+async fn search_ytm_by_isrc(http: &Client, isrc: &str) -> Option<String> {
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": "1.20250101.01.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "query": format!("\"{isrc}\""),
+        "params": "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"
+    });
+    let resp = http
+        .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .header("User-Agent", BROWSER_UA)
+        .header("Origin", "https://music.youtube.com")
+        .json(&body)
+        .send()
+        .await
+        .ok()?;
+    let text = resp.text().await.ok()?;
+    VIDEO_ID_RE
+        .captures(&text)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+fn strip_title_extras(title: &str) -> String {
+    let s = PAREN_STRIP_RE.replace_all(title, "");
+    let s = s.trim();
+    if s.is_empty() {
+        title.trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn normalize_str(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn score_candidate(target: &Track, cand: &Track, rank: usize) -> f64 {
+    let t_title = normalize_str(&strip_title_extras(&target.title));
+    let c_title = normalize_str(&strip_title_extras(&cand.title));
+    let t_artist = normalize_str(&target.artist);
+    let c_artist = normalize_str(&cand.artist);
+
+    let mut score = 80.0 - (rank as f64 * 2.5);
+    if t_title == c_title {
+        score += 60.0;
+    } else if c_title.contains(&t_title) || t_title.contains(&c_title) {
+        score += 30.0;
+    }
+    if !t_artist.is_empty() && (c_artist.contains(&t_artist) || t_artist.contains(&c_artist)) {
+        score += 35.0;
+    }
+    if target.duration_ms > 0 && cand.duration_ms > 0 {
+        let diff_s = (target.duration_ms - cand.duration_ms).abs() as f64 / 1000.0;
+        if diff_s <= 5.0 {
+            score += 25.0;
+        } else if diff_s <= 15.0 {
+            score += 10.0;
+        } else {
+            score -= diff_s.min(60.0) * 1.5;
+        }
+    }
+    let tl = target.title.to_lowercase();
+    let cl = cand.title.to_lowercase();
+    for kw in VARIANT_KEYWORDS {
+        if cl.contains(kw) && !tl.contains(kw) {
+            score -= 45.0;
+        }
+    }
+    score
+}
+
+fn parse_netscape_cookies_to_header(path: &str) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut pairs = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() >= 7 {
+            let domain = cols[0];
+            if domain.contains("youtube.com") || domain.contains("google.com") {
+                pairs.push(format!("{}={}", cols[5], cols[6]));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs.join("; "))
+    }
+}
+
+pub fn find_yt_dlp() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("yt-dlp.exe"));
+            candidates.push(dir.join("binaries").join("yt-dlp.exe"));
+        }
+    }
+    if let Some(local) = dirs::data_local_dir() {
+        candidates.push(local.join("Programs").join("Aether").join("binaries").join("yt-dlp.exe"));
+        candidates.push(local.join("Programs").join("Aether").join("yt-dlp.exe"));
+    }
+    for c in candidates {
+        if c.exists() {
+            return Some(c);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join("yt-dlp.exe");
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
