@@ -55,7 +55,7 @@ pub fn show(app: &mut AetherApp, ui: &mut Ui) {
         .collect();
 
     if !quick_playlists.is_empty() && app.home_chip != 1 {
-        let cols = if ui.available_width() > 760.0 { 3 } else { 2 };
+        let cols = if ui.available_width() > 680.0 { 3 } else { 2 };
         for row_start in (0..quick_playlists.len()).step_by(cols) {
             ui.grid(cols, 10.0, |ui, c| {
                 let Some((pid, pname, art, count)) = quick_playlists.get(row_start + c) else {
@@ -80,10 +80,22 @@ pub fn show(app: &mut AetherApp, ui: &mut Ui) {
                 let sc = ui.surface.secondary_color();
                 {
                     let mut p = ui.painter();
-                    let bg = Color::white(0.06 + hov * 0.08);
+                    if hov > 0.02 {
+                        // Luminous multi-tone Overglow bloom behind hovered quick-access tile
+                        p.shadow(
+                            r.rect.shrink(2.0),
+                            14.0,
+                            18.0,
+                            pal.accent.alpha(0.18 * hov),
+                        );
+                    }
+                    let bg = Color::white(0.06 + hov * 0.09);
                     p.fill(r.rect, 14.0, bg);
-                    p.stroke(r.rect, 14.0, 1.0, Color::white(0.07 + hov * 0.12));
+                    p.stroke(r.rect, 14.0, 1.0, Color::white(0.08 + hov * 0.16));
                     let art_r = Rect::from_min_size(r.rect.min + vec2(4.0, 4.0), vec2(48.0, 48.0));
+                    if hov > 0.02 {
+                        p.shadow(art_r, 10.0, 12.0, pal.glow.fade(0.55 * hov));
+                    }
                     p.image(art_r, 10.0, img, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
                     p.text(vec2(art_r.max.x + 12.0, r.rect.min.y + 11.0), &title_l, tc);
                     p.text(vec2(art_r.max.x + 12.0, r.rect.min.y + 30.0), &sub_l, sc);
@@ -203,8 +215,9 @@ fn hero_overglow_banner(
     pal: crate::themes::Palette,
     greeting: &str,
 ) {
+    let ds = &app.dev_style;
     let w = ui.available_width();
-    let h = 216.0;
+    let h = ds.hero_height.clamp(140.0, 300.0);
     let banner_rect = ui.allocate(vec2(w, h));
 
     let cur_opt = app.current_track.clone().or_else(|| app.favorites.first().cloned());
@@ -228,36 +241,49 @@ fn hero_overglow_banner(
     let text_w = (w - 230.0).max(160.0);
     let greet_l = ui.layout_text(
         greeting,
-        &TextStyle::new(34.0).weight(Weight::Heavy).truncate(text_w),
+        &TextStyle::new(ds.hero_greeting_size).weight(Weight::Heavy).truncate(text_w),
     );
     let title_l = ui.layout_text(
         &track_title,
-        &TextStyle::new(19.0).weight(Weight::Bold).truncate(text_w),
+        &TextStyle::new(ds.hero_title_size).weight(Weight::Bold).truncate(text_w),
     );
     let artist_l = ui.layout_text(&track_artist, &TextStyle::new(13.5).truncate(text_w));
 
-    // Paint cinematic dark gradient card + glowing circular album art on the right
+    // Paint cinematic dark gradient card + luminous multi-tone Overglow bloom + circular album art
     {
         let mut p = ui.painter();
+        let bass = app.audio_snap.bass.clamp(0.0, 1.0);
+        let energy = app.audio_snap.energy.clamp(0.0, 1.0);
         p.gradient(
             banner_rect,
-            24.0,
-            Color::hex(0x1D1720).alpha(0.86),
-            pal.bg_top.lerp(Color::hex(0x281B24), 0.5).alpha(0.82),
+            ds.hero_radius,
+            Color::hex(ds.hero_bg_left_hex).alpha(ds.hero_bg_alpha),
+            pal.bg_top.lerp(Color::hex(ds.hero_bg_right_hex), 0.5).alpha(ds.hero_bg_alpha),
             vec2(1.0, 0.3),
         );
-        p.stroke(banner_rect, 24.0, 1.0, Color::white(0.08));
+        // Specular glass border highlight
+        p.stroke(banner_rect, ds.hero_radius, 1.1, Color::white(0.13));
 
-        // Subtle glowing ambient halo behind the circular artwork
-        let art_size = 138.0;
+        // Luminous multi-tone album art bloom behind the circular artwork
+        let art_size = ds.hero_art_size.clamp(80.0, 180.0);
         let art_center = vec2(banner_rect.max.x - 104.0, banner_rect.center().y + 4.0);
-        let halo_r = Rect::from_center_size(art_center, Vec2::splat(art_size + 26.0));
-        p.fill(halo_r, Corner::Capsule, pal.accent.alpha(0.18));
+        let bloom_primary = Rect::from_center_size(
+            art_center + vec2(-10.0, -6.0),
+            Vec2::splat(art_size + 42.0 + bass * 20.0),
+        );
+        let bloom_secondary = Rect::from_center_size(
+            art_center + vec2(12.0, 10.0),
+            Vec2::splat(art_size + 34.0 + energy * 18.0),
+        );
+        p.shadow(bloom_primary, Corner::Capsule, 44.0, pal.glow.fade(0.65 + bass * 0.3));
+        p.shadow(bloom_secondary, Corner::Capsule, 38.0, pal.glow2.fade(0.55 + energy * 0.3));
+        let halo_r = Rect::from_center_size(art_center, Vec2::splat(art_size + 22.0));
+        p.fill(halo_r, Corner::Capsule, pal.accent.alpha(0.16 + bass * 0.08));
 
         // Horizontal audio-wave ribbon bars across the center-right
         let wave_x0 = banner_rect.min.x + 210.0;
         let wave_x1 = art_center.x - art_size * 0.5 - 16.0;
-        if wave_x1 > wave_x0 + 40.0 {
+        if ds.hero_show_wave && wave_x1 > wave_x0 + 40.0 {
             let count = 28;
             let step = (wave_x1 - wave_x0) / count as f32;
             let mid_y = banner_rect.center().y + 6.0;
@@ -424,8 +450,13 @@ fn home_card_tile(app: &mut AetherApp, ui: &mut Ui, card: &HomeCard, morph_seed:
 
     {
         let mut p = ui.painter();
+        if hov > 0.02 {
+            // Luminous multi-tone bloom behind hovered album card
+            p.shadow(shown_art.translate(vec2(-4.0, 2.0)), corner, 22.0, pal.glow.fade(0.42 * hov));
+            p.shadow(shown_art.translate(vec2(4.0, 4.0)), corner, 18.0, pal.glow2.fade(0.32 * hov));
+        }
         p.fill(r.rect, 18.0, Color::white(0.04 + hov * 0.08));
-        p.stroke(r.rect, 18.0, 1.0, Color::white(0.05 + hov * 0.12));
+        p.stroke(r.rect, 18.0, 1.0, Color::white(0.06 + hov * 0.14));
         p.shadow(shown_art.translate(vec2(0.0, 4.0 + hov * 4.0)), corner, 12.0, Color::black(0.32));
         p.image(shown_art, corner, img, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
 

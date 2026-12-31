@@ -1,0 +1,18 @@
+[2m2026-12-30T18:31:51.251405Z[0m [32m INFO[0m [AetherGPU] Launching 100% Pure-Rust Liquid Glass GPU Engine
+[2m2026-12-30T18:31:51.264607Z[0m [32m INFO[0m [DB] SQLite database ready at C:\Users\muham\AppData\Roaming\com.aether.player\aether.db
+[2m2026-12-30T18:31:51.266779Z[0m [32m INFO[0m [Resolver] Found yt-dlp engine at C:\Users\muham\.gemini\antigravity\scratch\aether-gpu\yt-dlp.exe
+[2m2026-12-30T18:31:51.267479Z[0m [32m INFO[0m [Resolver] Found Node.js JS runtime at C:\Program Files\nodejs\node.exe
+[2m2026-12-30T18:31:51.300034Z[0m [32m INFO[0m [Audio] WASAPI native output stream started
+[2m2026-12-30T18:31:52.369254Z[0m [32m INFO[0m rendering on NVIDIA GeForce GTX 750 Ti (Vulkan)
+[2m2026-12-30T18:31:52.370193Z[0m [32m INFO[0m [AetherGPU] First frame ready — 12 playlists, 582 liked songs, connected=true
+[2m2026-12-30T18:31:52.370472Z[0m [32m INFO[0m [Spotify] Attempting silent token refresh via saved sp_dc cookie
+[2m2026-12-30T18:31:52.370515Z[0m [32m INFO[0m [Spotify] Attempting silent token refresh via saved sp_dc cookie
+[2m2026-12-30T18:31:52.657959Z[0m [33m WARN[0m [Spotify] get_access_token returned HTTP 403 Forbidden; trying open.spotify.com session scrape
+[2m2026-12-30T18:31:52.671940Z[0m [33m WARN[0m [Spotify] get_access_token returned HTTP 403 Forbidden; trying open.spotify.com session scrape
+[2m2026-12-30T18:31:53.192548Z[0m [32m INFO[0m [Spotify] Starting full library sync via Pathfinder v2 GraphQL
+[2m2026-12-30T18:31:53.193004Z[0m [32m INFO[0m [Spotify] Attempting silent token refresh via saved sp_dc cookie
+[2m2026-12-30T18:31:53.206670Z[0m [32m INFO[0m [Spotify] Fetching personalized home shelves via Pathfinder v2
+[2m2026-12-30T18:31:53.207247Z[0m [32m INFO[0m [Spotify] Attempting silent token refresh via saved sp_dc cookie
+[2m2026-12-30T18:31:53.207790Z[0m [32m INFO[0m [Spotify] Attempting silent token refresh via saved sp_dc cookie
+[2m2026-12-30T18:31:53.263766Z[0m [33m WARN[0m [Spotify] get_access_token returned HTTP 403 Forbidden; trying open.spotify.com session scrape
+[2m2026-12-30T18:31:53.284621Z[0m [33m WARN[0m [Spotify] get_access_token returned HTTP 403 Forbidden; trying open.spotify.com session scrape

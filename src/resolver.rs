@@ -18,6 +18,7 @@ use walkdir::WalkDir;
 
 use crate::db::{app_cache_dir, AudioMatchRecord, Database};
 use crate::models::{AudioSourceInfo, Track};
+use crate::soundcloud;
 use crate::ytm;
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -69,7 +70,7 @@ pub struct AudioResolver {
     pub cache_dir: PathBuf,
     visitor_data: RwLock<Option<(String, Instant)>>,
     yt_dlp_path: RwLock<Option<PathBuf>>,
-    node_path: Option<PathBuf>,
+    node_runtime: String,
 }
 
 impl AudioResolver {
@@ -77,21 +78,19 @@ impl AudioResolver {
         let cache_dir = app_cache_dir().join("audio");
         let _ = std::fs::create_dir_all(&cache_dir);
         let yt_dlp_path = find_yt_dlp();
-        let node_path = find_node_runtime();
+        let node_runtime = find_node_runtime();
         if let Some(ref p) = yt_dlp_path {
             tracing::info!("[Resolver] Found yt-dlp engine at {}", p.display());
         } else {
             tracing::info!("[Resolver] InnerTube primary active (yt-dlp will auto-fetch if needed)");
         }
-        if let Some(ref n) = node_path {
-            tracing::info!("[Resolver] Found Node.js JS runtime at {}", n.display());
-        }
+        tracing::info!("[Resolver] Node.js JS runtime: {}", node_runtime);
         Self {
             http,
             cache_dir,
             visitor_data: RwLock::new(None),
             yt_dlp_path: RwLock::new(yt_dlp_path),
-            node_path,
+            node_runtime,
         }
     }
 
@@ -252,6 +251,11 @@ impl AudioResolver {
                 });
             }
             return Err(format!("Local file no longer exists: {}", p.display()));
+        }
+
+        // Layer 1B: Direct SoundCloud Track Resolution & Caching
+        if track.source == "soundcloud" || track.id.starts_with("soundcloud:") {
+            return self.resolve_soundcloud_playable(track, max_cache_mb).await;
         }
 
         // Layer 2: Match Spotify/YTM track -> YouTube Video ID
@@ -689,20 +693,206 @@ impl AudioResolver {
         Ok(final_path)
     }
 
+    async fn resolve_soundcloud_playable(
+        &self,
+        track: &Track,
+        max_cache_mb: u64,
+    ) -> Result<ResolvedAudioFile, String> {
+        let raw_id = track.id.strip_prefix("soundcloud:").unwrap_or(&track.id);
+        let clean_id: String = raw_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+        let cache_key = format!("sc_{clean_id}");
+
+        if let Some(cached) = self.cached_file_for_video(&cache_key) {
+            tracing::info!(
+                "[Resolver] Offline SoundCloud cache HIT for '{}' -> {}",
+                track.title,
+                cached.display()
+            );
+            return Ok(ResolvedAudioFile {
+                path: cached.clone(),
+                info: AudioSourceInfo {
+                    codec: cached
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("MP3")
+                        .to_uppercase(),
+                    origin: "SoundCloud (Cached)".to_string(),
+                    file_path: Some(cached.display().to_string()),
+                    matched_title: Some(track.title.clone()),
+                    matched_artist: Some(track.artist.clone()),
+                    ..Default::default()
+                },
+            });
+        }
+
+        let resolved = soundcloud::resolve_stream_detail(&self.http, &track.id).await?;
+        let ext = if resolved.mime_type.contains("mp4") || resolved.mime_type.contains("aac") {
+            "m4a"
+        } else if resolved.mime_type.contains("ogg") {
+            "ogg"
+        } else {
+            "mp3"
+        };
+
+        let target = if resolved.is_hls {
+            self.download_hls_to_cache(&cache_key, ext, &resolved.url).await?
+        } else {
+            self.download_to_cache(&cache_key, ext, &resolved.url, BROWSER_UA, None).await?
+        };
+
+        self.prune_cache_if_needed(max_cache_mb);
+        Ok(ResolvedAudioFile {
+            path: target.clone(),
+            info: AudioSourceInfo {
+                codec: ext.to_uppercase(),
+                bitrate_kbps: 128,
+                origin: "SoundCloud".to_string(),
+                file_path: Some(target.display().to_string()),
+                matched_title: resolved.title.or_else(|| Some(track.title.clone())),
+                matched_artist: resolved.artist.or_else(|| Some(track.artist.clone())),
+                ..Default::default()
+            },
+        })
+    }
+
+    async fn download_hls_to_cache(
+        &self,
+        cache_key: &str,
+        ext: &str,
+        m3u8_url: &str,
+    ) -> Result<PathBuf, String> {
+        let final_path = self.cache_dir.join(format!("{cache_key}.{ext}"));
+        let part_path = self.cache_dir.join(format!("{cache_key}.{ext}.part"));
+
+        let m3u8_resp = self
+            .http
+            .get(m3u8_url)
+            .header("User-Agent", BROWSER_UA)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to fetch SoundCloud HLS playlist: {e}"))?;
+        if !m3u8_resp.status().is_success() {
+            return Err(format!(
+                "SoundCloud HLS playlist returned HTTP {}",
+                m3u8_resp.status()
+            ));
+        }
+        let m3u8_text = m3u8_resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read SoundCloud HLS playlist: {e}"))?;
+
+        let mut segment_urls: Vec<String> = Vec::new();
+        for line in m3u8_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("#EXT-X-MAP:") {
+                if let Some(uri_start) = rest.find("URI=\"") {
+                    let after = &rest[uri_start + 5..];
+                    if let Some(uri_end) = after.find('"') {
+                        segment_urls.push(resolve_hls_segment_url(m3u8_url, &after[..uri_end]));
+                    }
+                }
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            segment_urls.push(resolve_hls_segment_url(m3u8_url, trimmed));
+        }
+
+        if segment_urls.is_empty() {
+            return Err("SoundCloud HLS playlist contained no media segments".to_string());
+        }
+
+        let mut file = tokio::fs::File::create(&part_path)
+            .await
+            .map_err(|e| format!("Failed to create HLS cache file: {e}"))?;
+
+        for seg_url in segment_urls {
+            let seg_resp = self
+                .http
+                .get(&seg_url)
+                .header("User-Agent", BROWSER_UA)
+                .send()
+                .await
+                .map_err(|e| format!("SoundCloud HLS segment fetch failed: {e}"))?;
+            if !seg_resp.status().is_success() {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(format!(
+                    "SoundCloud HLS segment returned HTTP {}",
+                    seg_resp.status()
+                ));
+            }
+            let bytes = seg_resp
+                .bytes()
+                .await
+                .map_err(|e| format!("SoundCloud HLS segment read failed: {e}"))?;
+            if let Err(e) = file.write_all(&bytes).await {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(format!("SoundCloud HLS cache write failed: {e}"));
+            }
+        }
+
+        file.flush().await.ok();
+        drop(file);
+        let _ = tokio::fs::rename(&part_path, &final_path).await;
+        Ok(final_path)
+    }
+
     async fn download_via_yt_dlp(
         &self,
         yt_dlp: &Path,
         video_id: &str,
         cookies_file: Option<&str>,
     ) -> Result<PathBuf, String> {
+        match self
+            .download_via_yt_dlp_with_client(yt_dlp, video_id, cookies_file, None)
+            .await
+        {
+            Ok(path) => Ok(path),
+            Err(first_err) => {
+                tracing::warn!(
+                    "[Resolver] yt-dlp default client failed for {} ({}); retrying with player_client=tv,mweb,web",
+                    video_id,
+                    first_err
+                );
+                self.download_via_yt_dlp_with_client(
+                    yt_dlp,
+                    video_id,
+                    cookies_file,
+                    Some("tv,mweb,web"),
+                )
+                .await
+                .map_err(|retry_err| format!("{first_err} | fallback: {retry_err}"))
+            }
+        }
+    }
+
+    pub async fn download_via_yt_dlp_with_client(
+        &self,
+        yt_dlp: &Path,
+        video_id: &str,
+        cookies_file: Option<&str>,
+        player_client: Option<&str>,
+    ) -> Result<PathBuf, String> {
         let out_path = self.cache_dir.join(format!("{video_id}.m4a"));
         let part_path = self.cache_dir.join(format!("{video_id}.dl.m4a"));
         let _ = std::fs::remove_file(&part_path);
-        let url = format!("https://www.youtube.com/watch?v={video_id}");
+        let url = format!("https://music.youtube.com/watch?v={video_id}");
         let mut cmd = tokio::process::Command::new(yt_dlp);
         cmd.arg("--no-playlist")
             .arg("--no-part")
             .arg("--force-overwrites")
+            .arg("--force-ipv4")
+            .arg("--js-runtimes")
+            .arg(&self.node_runtime)
+            .arg("--remote-components")
+            .arg("ejs:github")
             .arg("-f")
             .arg("140/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio")
             .arg("-o")
@@ -710,9 +900,9 @@ impl AudioResolver {
             .arg("--no-warnings")
             .arg("--quiet");
 
-        if let Some(ref node) = self.node_path {
-            cmd.arg("--js-runtimes")
-                .arg(format!("node:{}", node.display()));
+        if let Some(client) = player_client {
+            cmd.arg("--extractor-args")
+                .arg(format!("youtube:player_client={client}"));
         }
 
         if let Some(ck) = cookies_file {
@@ -747,9 +937,10 @@ impl AudioResolver {
             if meta.len() > 4096 {
                 let _ = std::fs::rename(&part_path, &out_path);
                 tracing::info!(
-                    "[Resolver] Cached via yt-dlp {} ({:.1} MB) -> {}",
+                    "[Resolver] Cached via yt-dlp {} ({:.1} MB, client={:?}) -> {}",
                     video_id,
                     meta.len() as f64 / 1_048_576.0,
+                    player_client,
                     out_path.display()
                 );
                 return Ok(out_path);
@@ -1277,25 +1468,50 @@ fn parse_netscape_cookies_to_header(path: &str) -> Option<String> {
     }
 }
 
-pub fn find_node_runtime() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
-        PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe"),
-    ];
-    for c in candidates {
-        if c.exists() {
-            return Some(c);
-        }
+fn resolve_hls_segment_url(playlist_url: &str, segment: &str) -> String {
+    if segment.starts_with("http://") || segment.starts_with("https://") {
+        return segment.to_string();
     }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let p = dir.join("node.exe");
-            if p.exists() {
-                return Some(p);
+    if segment.starts_with('/') {
+        if let Some(scheme_end) = playlist_url.find("://") {
+            let after_scheme = &playlist_url[scheme_end + 3..];
+            if let Some(path_start) = after_scheme.find('/') {
+                let origin = &playlist_url[..scheme_end + 3 + path_start];
+                return format!("{origin}{segment}");
             }
         }
     }
-    None
+    if let Some(last_slash) = playlist_url.rfind('/') {
+        format!("{}/{}", &playlist_url[..last_slash], segment)
+    } else {
+        segment.to_string()
+    }
+}
+
+pub fn find_node_runtime() -> String {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["node.exe", "node"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return format!("node:{}", p.display());
+                }
+            }
+        }
+    }
+    let mut candidates = vec![
+        PathBuf::from(r"C:\Program Files\nodejs\node.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\nodejs\node.exe"),
+    ];
+    if let Some(local) = dirs::data_local_dir() {
+        candidates.push(local.join("Programs").join("nodejs").join("node.exe"));
+    }
+    for c in candidates {
+        if c.is_file() {
+            return format!("node:{}", c.display());
+        }
+    }
+    "node".to_string()
 }
 
 pub fn find_yt_dlp() -> Option<PathBuf> {
@@ -1304,7 +1520,15 @@ pub fn find_yt_dlp() -> Option<PathBuf> {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("yt-dlp.exe"));
             candidates.push(dir.join("yt-dlp-x86_64-pc-windows-msvc.exe"));
+            candidates.push(dir.join("binaries").join("yt-dlp-x86_64-pc-windows-msvc.exe"));
             candidates.push(dir.join("binaries").join("yt-dlp.exe"));
+            candidates.push(
+                dir.join("src-tauri")
+                    .join("binaries")
+                    .join("yt-dlp-x86_64-pc-windows-msvc.exe"),
+            );
+            candidates.push(dir.join("src-tauri").join("binaries").join("yt-dlp.exe"));
+            candidates.push(dir.join("yt-dlp"));
             if let Some(parent) = dir.parent() {
                 candidates.push(
                     parent
@@ -1316,21 +1540,40 @@ pub fn find_yt_dlp() -> Option<PathBuf> {
             }
         }
     }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(
+        manifest_dir
+            .join("binaries")
+            .join("yt-dlp-x86_64-pc-windows-msvc.exe"),
+    );
+    candidates.push(manifest_dir.join("binaries").join("yt-dlp.exe"));
+    candidates.push(manifest_dir.join("binaries").join("yt-dlp"));
+    candidates.push(PathBuf::from("binaries/yt-dlp-x86_64-pc-windows-msvc.exe"));
+    candidates.push(PathBuf::from("binaries/yt-dlp.exe"));
+    candidates.push(PathBuf::from("src-tauri/binaries/yt-dlp-x86_64-pc-windows-msvc.exe"));
     candidates.push(app_cache_dir().join("bin").join("yt-dlp.exe"));
     if let Some(local) = dirs::data_local_dir() {
-        candidates.push(local.join("Programs").join("Aether").join("binaries").join("yt-dlp.exe"));
+        candidates.push(
+            local
+                .join("Programs")
+                .join("Aether")
+                .join("binaries")
+                .join("yt-dlp.exe"),
+        );
         candidates.push(local.join("Programs").join("Aether").join("yt-dlp.exe"));
     }
     for c in candidates {
-        if c.exists() {
+        if c.is_file() {
             return Some(c);
         }
     }
-    if let Ok(path_var) = std::env::var("PATH") {
+    if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            let p = dir.join("yt-dlp.exe");
-            if p.exists() {
-                return Some(p);
+            for name in ["yt-dlp.exe", "yt-dlp"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
             }
         }
     }

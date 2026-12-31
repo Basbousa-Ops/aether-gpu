@@ -116,6 +116,15 @@ pub struct LyricsData {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LyricsTranslationResult {
+    pub track_id: String,
+    pub target_lang: String,
+    pub mode: String,
+    pub translations: Vec<Option<String>>,
+    pub romanizations: Vec<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkipZone {
     pub id: String,
     pub start_sec: f64,

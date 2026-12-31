@@ -13,15 +13,18 @@ use crate::audio::{AudioSnapshot, DspParams, NativeAudioHost};
 use crate::auth_window;
 use crate::covers::CoverCache;
 use crate::db::{default_db_path, AudioMatchRecord, Database};
+use crate::dev_style::{DevStyle, DevStyleWatcher};
 use crate::discord::DiscordRpcManager;
 use crate::lyrics;
 use crate::models::{
     builtin_eq_presets, AudioEffect, AudioSourceInfo, EqPreset, HomeSection, ListeningStats,
-    LoopyConfig, LyricsData, NormalizationMode, Playlist, PlaylistSort, RepeatMode, SkipZone,
-    SpotifyArtistDetail, SpotifyAuthStatus, SpotifySearchResults, Track, YtmAuthStatus,
+    LoopyConfig, LyricsData, LyricsTranslationResult, NormalizationMode, Playlist, PlaylistSort,
+    RepeatMode, SkipZone, SpotifyArtistDetail, SpotifyAuthStatus, SpotifySearchResults, Track,
+    YtmAuthStatus,
 };
 use crate::resolver::{scan_local_folders, track_from_local_path, AudioResolver};
 use crate::scenes::SceneKind;
+use crate::soundcloud;
 use crate::spotify;
 use crate::themes::{GlassConfig, Palette};
 use crate::ytm;
@@ -77,6 +80,7 @@ impl SettingsTab {
 pub enum SearchTab {
     All,
     Songs,
+    SoundCloud,
     Playlists,
     Albums,
     Artists,
@@ -93,12 +97,17 @@ pub enum UiEvent {
         query: String,
         results: SpotifySearchResults,
     },
+    SoundCloudSearchLoaded {
+        query: String,
+        tracks: Vec<Track>,
+    },
     RemotePlaylistLoaded(Playlist),
     ArtistLoaded(SpotifyArtistDetail),
     TrackReady {
         track_id: String,
         info: AudioSourceInfo,
         duration_sec: f64,
+        audio_path: std::path::PathBuf,
     },
     TrackError {
         track_id: String,
@@ -107,6 +116,18 @@ pub enum UiEvent {
     LyricsLoaded {
         track_id: String,
         lyrics: LyricsData,
+    },
+    LyricsWordSynced {
+        track_id: String,
+        lyrics: LyricsData,
+    },
+    LyricsTranslated {
+        track_id: String,
+        translation: LyricsTranslationResult,
+    },
+    LyricsAiError {
+        track_id: String,
+        error: String,
     },
     ReleaseDateUpdated {
         track_id: String,
@@ -162,6 +183,9 @@ pub struct AetherApp {
 
     // Visuals & Preferences
     pub glass: GlassConfig,
+    pub dev_style: DevStyle,
+    pub dev_watcher: DevStyleWatcher,
+    pub dev_inspector_open: bool,
     pub scene: SceneKind,
     pub current_palette: Palette,
     pub dynamic_accent: Option<Color>,
@@ -194,12 +218,15 @@ pub struct AetherApp {
     pub search_tab: SearchTab,
     pub search_loading: bool,
     pub search_results: SpotifySearchResults,
+    pub soundcloud_results: Vec<Track>,
+    pub soundcloud_loading: bool,
     pub search_history: Vec<String>,
     pub playlist_search: String,
     pub playlist_sort: PlaylistSort,
 
     // Playback, Queue, DSP & Lyrics
     pub current_track: Option<Track>,
+    pub current_audio_path: Option<std::path::PathBuf>,
     pub current_source_info: AudioSourceInfo,
     pub queue: Vec<Track>,
     pub queue_idx: usize,
@@ -216,6 +243,11 @@ pub struct AetherApp {
     pub custom_eq_name: String,
     pub lyrics: Option<LyricsData>,
     pub lyrics_loading: bool,
+    pub lyrics_translation: Option<LyricsTranslationResult>,
+    pub lyrics_translate_mode: String,
+    pub lyrics_target_lang: String,
+    pub lyrics_translating: bool,
+    pub lyrics_word_syncing: bool,
     pub loopy_open: bool,
 
     // Popovers, Modals, Timers & Inputs
@@ -319,6 +351,8 @@ impl AetherApp {
 
         let output_devices = audio.list_output_devices();
         let current_palette = glass.palette(None);
+        let (dev_watcher, dev_style) = DevStyleWatcher::new();
+        let init_sidebar_w = dev_style.sidebar_width.clamp(190.0, 340.0);
 
         let mut app = Self {
             runtime,
@@ -336,7 +370,7 @@ impl AetherApp {
             page_appear: Spring::new(1.0),
             sidebar_open: true,
             sidebar_compact: false,
-            sidebar_width: 248.0,
+            sidebar_width: init_sidebar_w,
             sidebar_filter: String::new(),
             sidebar_lib_tab: 0,
             right_open: false,
@@ -346,6 +380,9 @@ impl AetherApp {
             cinema_mode: false,
             settings_tab: SettingsTab::General,
             glass,
+            dev_style,
+            dev_watcher,
+            dev_inspector_open: false,
             scene,
             current_palette,
             dynamic_accent: None,
@@ -374,10 +411,13 @@ impl AetherApp {
             search_tab: SearchTab::All,
             search_loading: false,
             search_results: SpotifySearchResults::default(),
+            soundcloud_results: Vec::new(),
+            soundcloud_loading: false,
             search_history,
             playlist_search: String::new(),
             playlist_sort: PlaylistSort::Custom,
             current_track: None,
+            current_audio_path: None,
             current_source_info: AudioSourceInfo::default(),
             queue: Vec::new(),
             queue_idx: 0,
@@ -394,6 +434,11 @@ impl AetherApp {
             custom_eq_name: String::new(),
             lyrics: None,
             lyrics_loading: false,
+            lyrics_translation: None,
+            lyrics_translate_mode: "off".to_string(),
+            lyrics_target_lang: "en".to_string(),
+            lyrics_translating: false,
+            lyrics_word_syncing: false,
             loopy_open: false,
             speed_popup_open: false,
             more_popup_open: false,
@@ -550,9 +595,17 @@ impl AetherApp {
         self.last_error = None;
         self.loading_track_id = Some(track.id.clone());
         self.current_track = Some(track.clone());
+        self.current_audio_path = None;
         self.current_source_info = AudioSourceInfo::default();
         self.lyrics = self.db.get_lyrics(&track.id).ok().flatten();
         self.lyrics_loading = self.lyrics.is_none();
+        self.lyrics_translation = self
+            .db
+            .get_lyrics_translation(&track.id, &self.lyrics_target_lang)
+            .ok()
+            .flatten();
+        self.lyrics_translating = false;
+        self.lyrics_word_syncing = false;
         self.dsp.loopy = self.db.get_loopy(&track.id).unwrap_or_else(|_| LoopyConfig {
             track_id: track.id.clone(),
             ..Default::default()
@@ -577,6 +630,7 @@ impl AetherApp {
             match res {
                 Ok(mut resolved) => {
                     let path = resolved.path.clone();
+                    let saved_path = path.clone();
                     let audio_ref = audio.clone();
                     let load_res =
                         tokio::task::spawn_blocking(move || audio_ref.load_file_and_play(&path))
@@ -591,6 +645,7 @@ impl AetherApp {
                                 track_id: tr.id.clone(),
                                 info: resolved.info,
                                 duration_sec: dur,
+                                audio_path: saved_path,
                             });
                         }
                         Err(e) => {
@@ -821,22 +876,25 @@ impl AetherApp {
         self.search_history = self.db.get_search_history().unwrap_or_default();
         self.global_search = q.clone();
         self.search_loading = true;
+        self.soundcloud_loading = true;
+        self.soundcloud_results.clear();
         self.navigate(ctx, Route::Search);
 
         let db = self.db.clone();
         let http = self.http.clone();
         let tx = self.tx.clone();
         let waker = ctx.waker();
+        let q_sp = q.clone();
         self.runtime.spawn(async move {
-            match spotify::spotify_search_all(&db, &http, &q, "all").await {
+            match spotify::spotify_search_all(&db, &http, &q_sp, "all").await {
                 Ok(results) => {
-                    let _ = tx.send(UiEvent::SearchLoaded { query: q, results });
+                    let _ = tx.send(UiEvent::SearchLoaded { query: q_sp, results });
                 }
                 Err(e) => {
                     // Fallback to YTM search if Spotify token is unavailable
-                    if let Ok(tracks) = ytm::ytm_search(&db, &http, &q, "songs").await {
+                    if let Ok(tracks) = ytm::ytm_search(&db, &http, &q_sp, "songs").await {
                         let _ = tx.send(UiEvent::SearchLoaded {
-                            query: q,
+                            query: q_sp,
                             results: SpotifySearchResults {
                                 tracks,
                                 ..Default::default()
@@ -845,6 +903,140 @@ impl AetherApp {
                     } else {
                         let _ = tx.send(UiEvent::Error(e));
                     }
+                }
+            }
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+
+        // Parallel SoundCloud catalog search
+        let http_sc = self.http.clone();
+        let tx_sc = self.tx.clone();
+        let waker_sc = ctx.waker();
+        self.runtime.spawn(async move {
+            let tracks = soundcloud::search_tracks(&http_sc, &q)
+                .await
+                .unwrap_or_default();
+            let _ = tx_sc.send(UiEvent::SoundCloudSearchLoaded { query: q, tracks });
+            if let Some(w) = waker_sc {
+                w.wake();
+            }
+        });
+    }
+
+    pub fn trigger_ai_word_sync(&mut self, ctx: &mut Context) {
+        if self.lyrics_word_syncing {
+            return;
+        }
+        let Some(track) = self.current_track.clone() else {
+            ctx.toast(Some(Icon::Info), "Play a track first to run AI Word-Sync");
+            return;
+        };
+        let Some(existing) = self.lyrics.clone() else {
+            ctx.toast(Some(Icon::Info), "No lyrics loaded yet to word-sync");
+            return;
+        };
+        self.lyrics_word_syncing = true;
+        ctx.toast(Some(Icon::Flash), "Running AI Hybrid Word-Sync...");
+
+        let db = self.db.clone();
+        let http = self.http.clone();
+        let resolver = self.resolver.clone();
+        let tx = self.tx.clone();
+        let waker = ctx.waker();
+        let max_cache = self.max_cache_mb;
+        let cached_path = self.current_audio_path.clone();
+
+        self.runtime.spawn(async move {
+            let audio_path = match cached_path {
+                Some(p) if p.exists() => Ok(p),
+                _ => resolver
+                    .resolve_playable(&db, &track, max_cache)
+                    .await
+                    .map(|r| r.path),
+            };
+            match audio_path {
+                Ok(path) => {
+                    match lyrics::ai_word_sync_lyrics(&http, &db, &track, &path, &existing).await {
+                        Ok(synced) => {
+                            let _ = tx.send(UiEvent::LyricsWordSynced {
+                                track_id: track.id,
+                                lyrics: synced,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(UiEvent::LyricsAiError {
+                                track_id: track.id,
+                                error: format!("AI Word-Sync failed: {err}"),
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::LyricsAiError {
+                        track_id: track.id,
+                        error: format!("Audio not available for AI Word-Sync: {err}"),
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+    }
+
+    pub fn trigger_translate_lyrics(&mut self, ctx: &mut Context, mode: &str) {
+        let norm = mode.trim().to_ascii_lowercase();
+        if norm == "off" {
+            self.lyrics_translate_mode = "off".to_string();
+            self.lyrics_translating = false;
+            ctx.request_repaint();
+            return;
+        }
+        let Some(track) = self.current_track.clone() else {
+            return;
+        };
+        let Some(lyr) = self.lyrics.clone() else {
+            ctx.toast(Some(Icon::Info), "No lyrics loaded to translate");
+            return;
+        };
+        self.lyrics_translate_mode = norm.clone();
+
+        // Check if already loaded in memory with matching track & mode
+        if let Some(ref existing) = self.lyrics_translation {
+            if existing.track_id == track.id
+                && existing.target_lang == self.lyrics_target_lang
+                && (existing.mode == norm || existing.mode == "both")
+            {
+                self.lyrics_translating = false;
+                ctx.request_repaint();
+                return;
+            }
+        }
+
+        self.lyrics_translating = true;
+        let db = self.db.clone();
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        let waker = ctx.waker();
+        let target_lang = self.lyrics_target_lang.clone();
+
+        self.runtime.spawn(async move {
+            match lyrics::translate_lyrics(&http, &db, &track.id, &lyr.lines, &target_lang, &norm)
+                .await
+            {
+                Ok(translation) => {
+                    let _ = tx.send(UiEvent::LyricsTranslated {
+                        track_id: track.id,
+                        translation,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(UiEvent::LyricsAiError {
+                        track_id: track.id,
+                        error: format!("Lyrics translation failed: {err}"),
+                    });
                 }
             }
             if let Some(w) = waker {
@@ -1257,6 +1449,10 @@ impl AetherApp {
                     self.search_loading = false;
                     self.search_results = results;
                 }
+                UiEvent::SoundCloudSearchLoaded { tracks, .. } => {
+                    self.soundcloud_loading = false;
+                    self.soundcloud_results = tracks;
+                }
                 UiEvent::RemotePlaylistLoaded(pl) => {
                     self.remote_playlist = Some(pl);
                 }
@@ -1267,9 +1463,11 @@ impl AetherApp {
                     track_id,
                     info,
                     duration_sec,
+                    audio_path,
                 } => {
                     if self.current_track.as_ref().map(|t| t.id.as_str()) == Some(track_id.as_str()) {
                         self.loading_track_id = None;
+                        self.current_audio_path = Some(audio_path);
                         self.current_source_info = info;
                         if let Some(ref mut tr) = self.current_track {
                             if tr.duration_ms <= 0 && duration_sec > 0.0 {
@@ -1290,6 +1488,27 @@ impl AetherApp {
                         self.lyrics = Some(lyrics);
                         self.lyrics_loading = false;
                     }
+                }
+                UiEvent::LyricsWordSynced { track_id, lyrics } => {
+                    self.lyrics_word_syncing = false;
+                    if self.current_track.as_ref().map(|t| t.id.as_str()) == Some(track_id.as_str()) {
+                        self.lyrics = Some(lyrics);
+                        self.lyrics_translation = None;
+                        ctx.toast(Some(Icon::Check), "AI Word-Sync complete!");
+                    }
+                }
+                UiEvent::LyricsTranslated { track_id, translation } => {
+                    self.lyrics_translating = false;
+                    if self.current_track.as_ref().map(|t| t.id.as_str()) == Some(track_id.as_str()) {
+                        self.lyrics_translation = Some(translation);
+                    }
+                }
+                UiEvent::LyricsAiError { track_id, error } => {
+                    if self.current_track.as_ref().map(|t| t.id.as_str()) == Some(track_id.as_str()) {
+                        self.lyrics_word_syncing = false;
+                        self.lyrics_translating = false;
+                    }
+                    ctx.toast(Some(Icon::Warning), error);
                 }
                 UiEvent::ReleaseDateUpdated { track_id, date } => {
                     if let Some(ref mut tr) = self.current_track {

@@ -68,6 +68,7 @@ pub fn show_lyrics_panel(app: &mut AetherApp, ui: &mut Ui, expanded: bool) {
     // Top Lyrics Utility Bar (Provider badge + Sync status + ±100ms Offset)
     ui.horizontal(|ui| {
         let short_prov = match lyr.provider.as_str() {
+            p if p.contains("ai") => "AI Sync",
             p if p.contains("spotify") => "Spotify",
             p if p.contains("lrclib") => "LRCLIB",
             p if p.contains("netease") => "NetEase",
@@ -92,6 +93,44 @@ pub fn show_lyrics_panel(app: &mut AetherApp, ui: &mut Ui, expanded: bool) {
             }
         }
     });
+
+    // AI Hybrid Word-Sync & Translation / Romanization Controls
+    if lyr.sync_type != "instrumental" {
+        ui.space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing = 4.0;
+            if app.lyrics_word_syncing {
+                ui.spinner();
+                ui.caption("Syncing...");
+            } else if ui
+                .add(
+                    Button::new("AI Sync")
+                        .icon(Icon::Flash)
+                        .small()
+                        .selected(lyr.sync_type == "word"),
+                )
+                .on_hover_text(ui, "Run AI Hybrid Word-Sync on current track")
+                .clicked()
+            {
+                app.trigger_ai_word_sync(ui.ctx);
+            }
+
+            ui.spacer();
+
+            if app.lyrics_translating {
+                ui.spinner();
+            }
+            for &(mode, lbl) in &[("off", "Off"), ("romanize", "Rom"), ("translate", "Trans"), ("both", "Both")] {
+                let active = app.lyrics_translate_mode == mode;
+                if ui
+                    .add(Button::new(lbl).small().plain().selected(active))
+                    .clicked()
+                {
+                    app.trigger_translate_lyrics(ui.ctx, mode);
+                }
+            }
+        });
+    }
 
     ui.space(6.0);
 
@@ -141,6 +180,16 @@ pub fn show_lyrics_panel(app: &mut AetherApp, ui: &mut Ui, expanded: bool) {
 
     let scroll_id = if expanded { "exp_sync_lyrics" } else { "side_sync_lyrics" };
     let mut seek_to_sec: Option<f64> = None;
+    let active_translation = if app.lyrics_translate_mode != "off" {
+        app.lyrics_translation
+            .as_ref()
+            .filter(|t| t.track_id == lyr.track_id)
+            .cloned()
+    } else {
+        None
+    };
+    let show_rom = matches!(app.lyrics_translate_mode.as_str(), "romanize" | "both");
+    let show_trans = matches!(app.lyrics_translate_mode.as_str(), "translate" | "both");
 
     ScrollArea::new()
         .id(scroll_id)
@@ -149,6 +198,7 @@ pub fn show_lyrics_panel(app: &mut AetherApp, ui: &mut Ui, expanded: bool) {
         .show(ui, |ui| {
             ui.spacing = if expanded { 14.0 } else { 10.0 };
             let avail_w = ui.available_width();
+            let wrap_w = (avail_w - 16.0).max(60.0);
 
             for (idx, line) in lyr.lines.iter().enumerate() {
                 if line.text.trim().is_empty() {
@@ -161,19 +211,59 @@ pub fn show_lyrics_panel(app: &mut AetherApp, ui: &mut Ui, expanded: bool) {
                 let active_size = base_size * 1.12;
                 let font_size = if is_active { active_size } else { base_size };
                 let weight = if is_active { Weight::Bold } else { Weight::Semibold };
-                let st = TextStyle::new(font_size).weight(weight).wrap((avail_w - 16.0).max(60.0));
+                let st = TextStyle::new(font_size).weight(weight).wrap(wrap_w);
                 let layout = ui.layout_text(&line.text, &st);
 
-                let row_h = (layout.size.y + 12.0).max(28.0);
+                let rom_layout = if show_rom {
+                    active_translation
+                        .as_ref()
+                        .and_then(|t| t.romanizations.get(idx))
+                        .and_then(|o| o.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| ui.layout_text(s, &TextStyle::new((base_size * 0.62).max(11.5)).wrap(wrap_w)))
+                } else {
+                    None
+                };
+                let trans_layout = if show_trans {
+                    active_translation
+                        .as_ref()
+                        .and_then(|t| t.translations.get(idx))
+                        .and_then(|o| o.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| ui.layout_text(s, &TextStyle::new((base_size * 0.66).max(12.0)).wrap(wrap_w)))
+                } else {
+                    None
+                };
+
+                let extra_h = rom_layout.as_ref().map(|l| l.size.y + 3.0).unwrap_or(0.0)
+                    + trans_layout.as_ref().map(|l| l.size.y + 3.0).unwrap_or(0.0);
+                let row_h = (layout.size.y + extra_h + 12.0).max(28.0);
                 let r = ui.allocate_response(vec2(avail_w, row_h), Sense::Click);
                 if r.hovered {
                     ui.ctx.cursor = Cursor::Pointer;
                 }
 
-                // Compute smooth 0.0..=1.0 sweep progress for active line
+                // Compute smooth 0.0..=1.0 sweep progress (word-accurate when word timings exist!)
                 let progress = if is_active {
-                    let span = (line.end_ms - line.start_ms).max(400) as f32;
-                    ((now_ms - line.start_ms) as f32 / span).clamp(0.0, 1.0)
+                    if !line.words.is_empty() {
+                        let total_w = line.words.len() as f32;
+                        let mut done = 0.0_f32;
+                        for w in &line.words {
+                            if now_ms >= w.end_ms {
+                                done += 1.0;
+                            } else if now_ms > w.start_ms {
+                                let w_span = (w.end_ms - w.start_ms).max(80) as f32;
+                                done += ((now_ms - w.start_ms) as f32 / w_span).clamp(0.0, 1.0);
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                        (done / total_w).clamp(0.0, 1.0)
+                    } else {
+                        let span = (line.end_ms - line.start_ms).max(400) as f32;
+                        ((now_ms - line.start_ms) as f32 / span).clamp(0.0, 1.0)
+                    }
                 } else if is_past {
                     1.0
                 } else {
@@ -182,6 +272,7 @@ pub fn show_lyrics_panel(app: &mut AetherApp, ui: &mut Ui, expanded: bool) {
 
                 {
                     let mut p = ui.painter();
+                    let mut sub_y = r.rect.min.y + 6.0 + layout.size.y + 3.0;
                     if is_active {
                         // Subtle glowing liquid-glass highlight pill behind active lyric
                         p.fill(r.rect, 12.0, pal.accent.alpha(0.11));
@@ -214,6 +305,15 @@ pub fn show_lyrics_panel(app: &mut AetherApp, ui: &mut Ui, expanded: bool) {
                             0.30
                         };
                         p.text(r.rect.min + vec2(8.0, 6.0), &layout, Color::white(alpha));
+                    }
+                    if let Some(ref rl) = rom_layout {
+                        let col = if is_active { pal.accent.alpha(0.92) } else { pal.accent.alpha(0.50) };
+                        p.text(vec2(r.rect.min.x + 8.0, sub_y), rl, col);
+                        sub_y += rl.size.y + 3.0;
+                    }
+                    if let Some(ref tl) = trans_layout {
+                        let col = if is_active { Color::white(0.78) } else { Color::white(0.38) };
+                        p.text(vec2(r.rect.min.x + 8.0, sub_y), tl, col);
                     }
                 }
 

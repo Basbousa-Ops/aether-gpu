@@ -7,8 +7,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::models::{
-    EqPreset, ListeningStats, LoopyConfig, LyricLine, LyricsData, Playlist, SkipZone, TopItem,
-    Track,
+    EqPreset, ListeningStats, LoopyConfig, LyricLine, LyricsData, LyricsTranslationResult,
+    Playlist, SkipZone, TopItem, Track,
 };
 
 #[derive(Debug, Clone)]
@@ -194,6 +194,16 @@ impl Database {
                 name TEXT PRIMARY KEY,
                 gains_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS lyrics_translations (
+                track_id TEXT NOT NULL,
+                target_lang TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                translations_json TEXT NOT NULL DEFAULT '[]',
+                romanizations_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (track_id, target_lang, mode)
             );
             ",
         )
@@ -757,6 +767,89 @@ impl Database {
             params![track_id, offset_ms, now],
         )
         .map_err(|e| format!("Failed to save lyrics offset: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_lyrics_translation(
+        &self,
+        track_id: &str,
+        target_lang: &str,
+    ) -> Result<Option<LyricsTranslationResult>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("DB lock poisoned: {e}"))?;
+        let row = conn
+            .query_row(
+                "
+                SELECT mode, translations_json, romanizations_json
+                FROM lyrics_translations
+                WHERE track_id = ?1 AND target_lang = ?2
+                ORDER BY updated_at DESC
+                LIMIT 1
+                ",
+                params![track_id, target_lang],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| format!("Failed to query lyrics_translations: {e}"))?;
+
+        if let Some((mode, translations_json, romanizations_json)) = row {
+            let translations: Vec<Option<String>> =
+                serde_json::from_str(&translations_json).unwrap_or_default();
+            let romanizations: Vec<Option<String>> =
+                serde_json::from_str(&romanizations_json).unwrap_or_default();
+            Ok(Some(LyricsTranslationResult {
+                track_id: track_id.to_string(),
+                target_lang: target_lang.to_string(),
+                mode,
+                translations,
+                romanizations,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn save_lyrics_translation(&self, t: &LyricsTranslationResult) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| format!("DB lock poisoned: {e}"))?;
+        let translations_json = serde_json::to_string(&t.translations)
+            .map_err(|e| format!("Serialize translations err: {e}"))?;
+        let romanizations_json = serde_json::to_string(&t.romanizations)
+            .map_err(|e| format!("Serialize romanizations err: {e}"))?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "
+            INSERT INTO lyrics_translations (track_id, target_lang, mode, translations_json, romanizations_json, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(track_id, target_lang, mode) DO UPDATE SET
+                translations_json = excluded.translations_json,
+                romanizations_json = excluded.romanizations_json,
+                updated_at = excluded.updated_at
+            ",
+            params![
+                t.track_id,
+                t.target_lang,
+                t.mode,
+                translations_json,
+                romanizations_json,
+                now,
+            ],
+        )
+        .map_err(|e| format!("Failed to save lyrics_translations: {e}"))?;
+        Ok(())
+    }
+
+    pub fn delete_lyrics_translations(&self, track_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| format!("DB lock poisoned: {e}"))?;
+        conn.execute(
+            "DELETE FROM lyrics_translations WHERE track_id = ?1",
+            params![track_id],
+        )
+        .map_err(|e| format!("Failed to delete lyrics_translations: {e}"))?;
         Ok(())
     }
 

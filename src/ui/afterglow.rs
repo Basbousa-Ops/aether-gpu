@@ -109,7 +109,7 @@ pub fn show(app: &mut AetherApp, ui: &mut Ui) {
             "SLIDE 6 OF 6 • LIBRARY PULSE",
             format!("{} Liked Songs", app.favorites.len()),
             format!(
-                "{} playlists • {} local audio files • Powered by Aether GPU.",
+                "{} playlists • {} local audio files • Powered by Aether.",
                 app.playlists.len(),
                 app.local_tracks.len()
             ),
@@ -152,8 +152,10 @@ pub fn show(app: &mut AetherApp, ui: &mut Ui) {
 
         if let Some(img) = art_img {
             let ar = Rect::from_min_size(vec2(r.max.x - 184.0, r.min.y + 54.0), vec2(156.0, 156.0));
+            p.shadow(ar.translate(vec2(-6.0, 4.0)), 18.0, 32.0, pal.glow.fade(0.65));
             p.shadow(ar.translate(vec2(0.0, 8.0)), 18.0, 22.0, Color::black(0.45));
             p.image(ar, 18.0, img, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+            p.stroke(ar, 18.0, 1.1, Color::white(0.22));
         }
 
         p.text(r.min + vec2(28.0, 48.0), &kl, Color::white(0.78));

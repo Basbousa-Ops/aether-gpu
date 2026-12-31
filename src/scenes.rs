@@ -78,30 +78,36 @@ pub fn paint_scene(
     audio: &AudioSnapshot,
     cover_img: Option<ImageId>,
     reduce_motion: bool,
+    cinema_mode: bool,
 ) {
     let screen = ctx.screen;
     let bg = screen.expand(64.0);
     let t = if reduce_motion { 0.0 } else { ctx.time as f32 };
-    let bass = audio.bass.clamp(0.0, 1.0);
-    let mid = audio.mid.clamp(0.0, 1.0);
-    let treble = audio.treble.clamp(0.0, 1.0);
-    let energy = audio.energy.clamp(0.0, 1.0);
+    let boost = if cinema_mode { 1.35 } else { 1.0 };
+    let bass = (audio.bass * boost).clamp(0.0, 1.0);
+    let mid = (audio.mid * boost).clamp(0.0, 1.0);
+    let treble = (audio.treble * boost).clamp(0.0, 1.0);
+    let energy = (audio.energy * boost).clamp(0.0, 1.0);
 
     let mut p = ctx.background();
 
     // Base rich gradient backdrop
     p.gradient(bg, 0.0, pal.bg_top, pal.bg_bottom, vec2(0.15, 1.0));
 
-    // Subtle album-art atmospheric wash when playing
+    // Subtle album-art atmospheric wash when playing (richer in Cinema mode)
     if let Some(img) = cover_img {
-        let alpha = 0.08 + energy * 0.08;
+        let alpha = if cinema_mode {
+            0.14 + energy * 0.14
+        } else {
+            0.08 + energy * 0.08
+        };
         p.image(bg, 0.0, img, rect(0.0, 0.0, 1.0, 1.0), Color::white(alpha));
         // Dark vignette veil to guarantee high contrast for text & glass
         p.gradient(
             bg,
             0.0,
-            pal.bg_top.alpha(0.62),
-            pal.bg_bottom.alpha(0.84),
+            pal.bg_top.alpha(if cinema_mode { 0.52 } else { 0.62 }),
+            pal.bg_bottom.alpha(if cinema_mode { 0.78 } else { 0.84 }),
             vec2(0.0, 1.0),
         );
     }

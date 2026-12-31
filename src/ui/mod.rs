@@ -28,11 +28,26 @@ use crate::state::{AetherApp, RightTab, Route, SettingsTab};
 use crate::ui::playlist::PlaylistHeaderMeta;
 
 pub fn render_app(app: &mut AetherApp, ctx: &mut Context, info: &FrameInfo) {
-    // 1. Poll background events, audio snapshot, sleep timer, and covers
+    // 1. Poll background events, audio snapshot, sleep timer, covers, and hot-reload dev_style.json
     app.poll_background_events(ctx);
+    if app.dev_watcher.poll(&mut app.dev_style) {
+        app.sidebar_width = app.dev_style.sidebar_width.clamp(190.0, 340.0);
+        ctx.toast_icon(Icon::Sliders, format!("Dev hot-reload #{}", app.dev_watcher.reload_count));
+        ctx.request_repaint();
+    }
 
-    // 2. Apply active Theme + Live Glass Material sliders to `rust-glass` Context
-    let pal = app.glass.apply_to_context(ctx, app.dynamic_accent);
+    // 2. Apply active Theme + Live Glass Material sliders + DevStyle overrides to `rust-glass` Context
+    let accent_override = app.dev_style.accent_override_hex.map(Color::hex).or(app.dynamic_accent);
+    let pal = app.glass.apply_to_context(ctx, accent_override);
+    ctx.theme.thick.tint = Some(
+        Color::hex(app.dev_style.panel_tint_hex)
+            .alpha(app.dev_style.panel_tint_alpha.clamp(0.05, 0.95)),
+    );
+    ctx.theme.thick.tint_follow = app.dev_style.panel_tint_follow.clamp(0.0, 1.0);
+    ctx.theme.regular.tint = Some(
+        Color::hex(app.dev_style.regular_tint_hex)
+            .alpha(app.dev_style.regular_tint_alpha.clamp(0.05, 0.95)),
+    );
     app.current_palette = pal;
 
     // 3. Keyboard Shortcuts (when not typing in a text field)
@@ -51,10 +66,11 @@ pub fn render_app(app: &mut AetherApp, ctx: &mut Context, info: &FrameInfo) {
         &app.audio_snap,
         active_cover_img,
         app.glass.reduce_motion,
+        app.cinema_mode,
     );
 
     let screen = ctx.screen;
-    let margin = 12.0;
+    let margin = app.dev_style.margin.clamp(4.0, 28.0);
 
     // 5. Full-canvas Expanded / Cinema mode takes over cleanly when active
     if app.expanded_open || app.cinema_mode {
@@ -80,7 +96,11 @@ pub fn render_app(app: &mut AetherApp, ctx: &mut Context, info: &FrameInfo) {
     };
     let right_w = ctx.animate(Id::new("right_w"), target_right_w, Tuning::SMOOTH);
 
-    let dock_h = if app.loopy_open { 122.0 } else { 80.0 };
+    let dock_h = if app.loopy_open {
+        app.dev_style.dock_height + 42.0
+    } else {
+        app.dev_style.dock_height
+    };
     let dock_anim_h = ctx.animate(Id::new("dock_h"), dock_h, Tuning::SMOOTH);
 
     let side_rect = rect(margin, margin, side_w.max(0.0), (screen.height() - margin * 2.0).max(100.0));
@@ -99,7 +119,7 @@ pub fn render_app(app: &mut AetherApp, ctx: &mut Context, info: &FrameInfo) {
     };
     let center_w = (center_right - center_left).max(320.0);
 
-    let toolbar_h = 52.0;
+    let toolbar_h = app.dev_style.toolbar_height.clamp(38.0, 68.0);
     let toolbar_rect = rect(center_left, margin, center_w, toolbar_h);
 
     let main_rect = Rect {
@@ -192,6 +212,16 @@ pub fn render_app(app: &mut AetherApp, ctx: &mut Context, info: &FrameInfo) {
 
     // 12. Floating Glass Modals (Speed & Pitch, More Controls, Swap Audio Source, New Playlist)
     render_modals(app, ctx);
+
+    // 13. Live Dev Mode Inspector Overlay (Ctrl+Shift+D)
+    crate::dev_style::render_dev_inspector(
+        &mut app.dev_style,
+        &mut app.dev_watcher,
+        &mut app.glass,
+        &mut app.dev_inspector_open,
+        ctx,
+        info,
+    );
 }
 
 fn render_center_route(app: &mut AetherApp, ui: &mut Ui, info: &FrameInfo) {
@@ -552,8 +582,19 @@ fn render_sidebar(app: &mut AetherApp, ctx: &mut Context, rect: Rect) {
             // Full Sidebar Mode
             // Brand Header (Clean Overglow-style title, no "GPU")
             ui.horizontal(|ui| {
-                ui.styled_text("Aether", TextStyle::new(17.0).weight(Weight::Bold), Color::WHITE);
+                ui.styled_text(
+                    &app.dev_style.sidebar_title,
+                    TextStyle::new(app.dev_style.sidebar_title_size).weight(Weight::Bold),
+                    Color::WHITE,
+                );
                 ui.spacer();
+                if ui
+                    .add(Button::icon_only(Icon::Sliders).plain().small().selected(app.dev_inspector_open))
+                    .on_hover_text(ui, "Dev Mode Inspector (Ctrl+Shift+D)")
+                    .clicked()
+                {
+                    app.dev_inspector_open = !app.dev_inspector_open;
+                }
                 if ui
                     .add(Button::icon_only(Icon::Plus).plain().small())
                     .on_hover_text(ui, "New Local Playlist")
@@ -1062,8 +1103,9 @@ fn render_player_dock(app: &mut AetherApp, ctx: &mut Context, rect: Rect) {
                     app.sync_dsp_to_engine();
                 }
 
-                // Sleek custom horizontal volume bar (matches seekbar cleanly!)
-                let vol_r = ui.allocate_response(vec2(82.0, 22.0), Sense::Drag);
+                // 1:1 synced horizontal volume bar (matches seekbar & Settings -> Playback)
+                let vol_r = ui.allocate_response(vec2(84.0, 22.0), Sense::Drag);
+                let vol_hov = ui.ctx.animate_bool(vol_r.id.with("vh"), vol_r.hovered || vol_r.held, Tuning::SNAP);
                 if vol_r.hovered || vol_r.held {
                     ui.ctx.cursor = Cursor::Pointer;
                 }
@@ -1072,15 +1114,15 @@ fn render_player_dock(app: &mut AetherApp, ctx: &mut Context, rect: Rect) {
                 {
                     let f = ((pt.x - vol_r.rect.min.x) / vol_r.rect.width().max(1.0)).clamp(0.0, 1.0);
                     app.dsp.volume = f;
-                    app.dsp.muted = false;
+                    app.dsp.muted = f <= 0.001;
                     app.sync_dsp_to_engine();
                 }
                 {
                     let mut p = ui.painter();
                     let cy = vol_r.rect.center().y;
                     let rail = Rect {
-                        min: vec2(vol_r.rect.min.x, cy - 2.2),
-                        max: vec2(vol_r.rect.max.x, cy + 2.2),
+                        min: vec2(vol_r.rect.min.x, cy - 2.3),
+                        max: vec2(vol_r.rect.max.x, cy + 2.3),
                     };
                     p.fill(rail, Corner::Capsule, Color::white(0.18));
                     let effective = if app.dsp.muted { 0.0 } else { app.dsp.volume.clamp(0.0, 1.0) };
@@ -1090,13 +1132,28 @@ fn render_player_dock(app: &mut AetherApp, ctx: &mut Context, rect: Rect) {
                         Corner::Capsule,
                         pal.accent,
                     );
-                    let knob_sz = if vol_r.hovered || vol_r.held { 11.0 } else { 8.0 };
+                    let knob_pos = vec2(rail.min.x + fw, cy);
+                    if vol_hov > 0.05 {
+                        p.shadow(
+                            Rect::from_center_size(knob_pos, Vec2::splat(14.0)),
+                            Corner::Capsule,
+                            8.0,
+                            pal.accent.alpha(0.55 * vol_hov),
+                        );
+                    }
+                    let knob_sz = 8.0 + vol_hov * 3.5;
                     p.fill(
-                        Rect::from_center_size(vec2(rail.min.x + fw, cy), Vec2::splat(knob_sz)),
+                        Rect::from_center_size(knob_pos, Vec2::splat(knob_sz)),
                         Corner::Capsule,
                         Color::WHITE,
                     );
                 }
+                let vol_tip = if app.dsp.muted {
+                    "Muted".to_string()
+                } else {
+                    format!("Volume: {:.0}%", app.dsp.volume * 100.0)
+                };
+                vol_r.on_hover_text(ui, &vol_tip);
 
                 if ui
                     .add(Button::icon_only(Icon::Ellipsis).plain().small())
@@ -1293,6 +1350,24 @@ fn render_modals(app: &mut AetherApp, ctx: &mut Context) {
             app.sync_dsp_to_engine();
         }
 
+        ui.caption("Quick Audio FX:");
+        ui.horizontal(|ui| {
+            ui.spacing = 4.0;
+            for &fx in &[
+                AudioEffect::None,
+                AudioEffect::Reverb,
+                AudioEffect::BassBoost,
+                AudioEffect::LoFi,
+            ] {
+                let active = app.dsp.effect == fx;
+                if ui.add(Button::new(fx.name()).small().selected(active)).clicked() {
+                    app.dsp.effect = fx;
+                    app.sync_dsp_to_engine();
+                }
+            }
+        });
+        ui.space(4.0);
+
         if ui
             .add(Button::new("Equalizer & 8 Audio FX").icon(Icon::Sliders).width(ui.available_width()))
             .clicked()
@@ -1437,6 +1512,10 @@ fn handle_shortcuts(app: &mut AetherApp, ctx: &mut Context) {
     }
 
     // Global command shortcuts work anywhere
+    if mods.command && mods.shift && (ctx.input.take_key(Key::Char('d')) || ctx.input.take_key(Key::Char('D'))) {
+        app.dev_inspector_open = !app.dev_inspector_open;
+        return;
+    }
     if mods.command && ctx.input.take_key(Key::Char('b')) {
         app.sidebar_open = !app.sidebar_open;
         return;

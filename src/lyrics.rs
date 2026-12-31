@@ -1,18 +1,26 @@
 #![allow(dead_code)]
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use aes_gcm::aead::Aead;
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use base64::Engine as _;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::db::Database;
-use crate::models::{LyricLine, LyricWord, LyricsData, Track};
+use crate::models::{LyricLine, LyricWord, LyricsData, LyricsTranslationResult, Track};
 use crate::ytm;
 
 const LRCLIB_UA: &str = "Aether/1.0.0 (https://github.com/aether-player)";
+const AETHER_AI_UA: &str = "Aether/2.3.0 (Windows NT 10.0; Win64; x64)";
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const DEFAULT_AI_BASE_URL: &str = "https://ai.elhadary.cfd/v1";
+const MAX_AI_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 
 static TITLE_PARENS_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\s*[\(\[](?:feat\.?|ft\.?|featuring|official\s*(?:music\s*)?video|official\s*audio|lyric\s*video|lyrics?|audio|hd|hq|explicit|clean|remaster(?:ed)?[^\)\]]*|radio\s*edit|album\s*version|single\s*version|bonus\s*track|deluxe[^\)\]]*)[\)\]]")
@@ -26,6 +34,9 @@ static TITLE_DASH_RE: Lazy<Regex> = Lazy::new(|| {
 
 static LRC_TS_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]").expect("valid LRC regex"));
+
+static LRC_WORD_TS_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>").expect("valid LRC word regex"));
 
 static YRC_LINE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\[(\d+),(\d+)\](.*)$").expect("valid YRC line regex"));
@@ -276,29 +287,97 @@ fn parse_lrclib_word_yaml(yaml_str: &str) -> Option<Vec<LyricLine>> {
     }
 }
 
-fn parse_lrc_lines(lrc: &str) -> Vec<LyricLine> {
+fn parse_ts_ms(mins_s: &str, secs_s: &str, frac_s: &str) -> i64 {
+    let mins: i64 = mins_s.parse().unwrap_or(0);
+    let secs: i64 = secs_s.parse().unwrap_or(0);
+    let ms: i64 = match frac_s.len() {
+        1 => frac_s.parse::<i64>().unwrap_or(0) * 100,
+        2 => frac_s.parse::<i64>().unwrap_or(0) * 10,
+        3 => frac_s.parse::<i64>().unwrap_or(0),
+        _ => 0,
+    };
+    mins * 60_000 + secs * 1000 + ms
+}
+
+fn strip_lrc_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("bg:") || lower.starts_with("v1:") || lower.starts_with("v2:") {
+        return trimmed[3..].trim().to_string();
+    }
+    if lower.starts_with("v1000:") {
+        return trimmed[6..].trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+fn parse_inline_word_tags(raw: &str, line_end_ms: i64) -> (String, Vec<LyricWord>) {
+    let matches: Vec<(usize, usize, i64)> = LRC_WORD_TS_RE
+        .captures_iter(raw)
+        .filter_map(|caps| {
+            let full = caps.get(0)?;
+            let mins = caps.get(1)?.as_str();
+            let secs = caps.get(2)?.as_str();
+            let frac = caps.get(3).map(|m| m.as_str()).unwrap_or("0");
+            Some((full.start(), full.end(), parse_ts_ms(mins, secs, frac)))
+        })
+        .collect();
+
+    if matches.is_empty() {
+        return (raw.trim().to_string(), Vec::new());
+    }
+
+    let mut words = Vec::with_capacity(matches.len());
+    for i in 0..matches.len() {
+        let (_, end_idx, start_ms) = matches[i];
+        let next_start_idx = if i + 1 < matches.len() {
+            matches[i + 1].0
+        } else {
+            raw.len()
+        };
+        let word_text = raw[end_idx..next_start_idx].to_string();
+        if word_text.trim().is_empty() {
+            continue;
+        }
+        let end_ms = if i + 1 < matches.len() && matches[i + 1].2 > start_ms {
+            matches[i + 1].2
+        } else if line_end_ms > start_ms {
+            line_end_ms
+        } else {
+            start_ms + 300
+        };
+        words.push(LyricWord {
+            text: word_text,
+            start_ms,
+            end_ms,
+        });
+    }
+
+    if let Some(first) = words.first_mut() {
+        first.text = first.text.trim_start().to_string();
+    }
+    let clean_text = LRC_WORD_TS_RE.replace_all(raw, "").trim().to_string();
+    (clean_text, words)
+}
+
+pub fn parse_lrc_lines(lrc: &str) -> Vec<LyricLine> {
     let mut entries: Vec<(i64, String)> = Vec::new();
 
     for raw_line in lrc.lines() {
         let mut timestamps = Vec::new();
         for caps in LRC_TS_RE.captures_iter(raw_line) {
-            let mins: i64 = caps.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-            let secs: i64 = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-            let frac_str = caps.get(3).map(|m| m.as_str()).unwrap_or("0");
-            let ms: i64 = match frac_str.len() {
-                1 => frac_str.parse::<i64>().unwrap_or(0) * 100,
-                2 => frac_str.parse::<i64>().unwrap_or(0) * 10,
-                3 => frac_str.parse::<i64>().unwrap_or(0),
-                _ => 0,
-            };
-            timestamps.push(mins * 60_000 + secs * 1000 + ms);
+            let mins = caps.get(1).map(|m| m.as_str()).unwrap_or("0");
+            let secs = caps.get(2).map(|m| m.as_str()).unwrap_or("0");
+            let frac = caps.get(3).map(|m| m.as_str()).unwrap_or("0");
+            timestamps.push(parse_ts_ms(mins, secs, frac));
         }
 
         if timestamps.is_empty() {
             continue;
         }
 
-        let text = LRC_TS_RE.replace_all(raw_line, "").trim().to_string();
+        let stripped = LRC_TS_RE.replace_all(raw_line, "");
+        let text = strip_lrc_prefix(&stripped);
         if text.is_empty() {
             continue;
         }
@@ -312,7 +391,7 @@ fn parse_lrc_lines(lrc: &str) -> Vec<LyricLine> {
 
     let mut lines = Vec::with_capacity(entries.len());
     for i in 0..entries.len() {
-        let (start_ms, ref text) = entries[i];
+        let (start_ms, ref raw_text) = entries[i];
         let end_ms = if i + 1 < entries.len() {
             let next_start = entries[i + 1].0;
             if next_start > start_ms {
@@ -324,11 +403,16 @@ fn parse_lrc_lines(lrc: &str) -> Vec<LyricLine> {
             start_ms + 4000
         };
 
+        let (text, words) = parse_inline_word_tags(raw_text, end_ms);
+        if text.is_empty() {
+            continue;
+        }
+
         lines.push(LyricLine {
-            text: text.clone(),
+            text,
             start_ms,
             end_ms,
-            words: Vec::new(),
+            words,
         });
     }
 
@@ -804,6 +888,472 @@ fn auto_time_plain_lyrics(plain: &str, duration_ms: i64) -> Vec<LyricLine> {
     lines
 }
 
+// ─── Local .lrc Sidecar & Pure-Rust ID3v2 SYLT/USLT Reader ───────────────────
+
+fn id3_decode_text(encoding: u8, bytes: &[u8]) -> String {
+    match encoding {
+        0 => bytes.iter().map(|&b| b as char).collect(),
+        1 => {
+            if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+                let units: Vec<u16> = bytes[2..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            } else if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+                let units: Vec<u16> = bytes[2..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            } else {
+                let units: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            }
+        }
+        2 => {
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => String::from_utf8_lossy(bytes).to_string(),
+    }
+}
+
+fn id3_find_null_terminated(encoding: u8, data: &[u8]) -> Option<(&[u8], usize)> {
+    if encoding == 1 || encoding == 2 {
+        let mut i = 0usize;
+        while i + 1 < data.len() {
+            if data[i] == 0 && data[i + 1] == 0 {
+                return Some((&data[..i], i + 2));
+            }
+            i += 2;
+        }
+        None
+    } else {
+        let pos = data.iter().position(|&b| b == 0)?;
+        Some((&data[..pos], pos + 1))
+    }
+}
+
+fn parse_id3_lyrics_from_file(path: &Path) -> (Option<Vec<LyricLine>>, Option<String>) {
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("mp3"))
+        .unwrap_or(false);
+    if !ext_ok {
+        return (None, None);
+    }
+    let Ok(file_bytes) = std::fs::read(path) else {
+        return (None, None);
+    };
+    if file_bytes.len() < 10 || &file_bytes[0..3] != b"ID3" {
+        return (None, None);
+    }
+    let version = file_bytes[3];
+    if version != 3 && version != 4 {
+        return (None, None);
+    }
+    let flags = file_bytes[5];
+    let tag_size = (((file_bytes[6] as usize) & 0x7F) << 21)
+        | (((file_bytes[7] as usize) & 0x7F) << 14)
+        | (((file_bytes[8] as usize) & 0x7F) << 7)
+        | ((file_bytes[9] as usize) & 0x7F);
+    let tag_end = (10 + tag_size).min(file_bytes.len());
+    let mut pos = 10usize;
+
+    if (flags & 0x40) != 0 && pos + 4 <= tag_end {
+        let ext_size = if version == 4 {
+            (((file_bytes[pos] as usize) & 0x7F) << 21)
+                | (((file_bytes[pos + 1] as usize) & 0x7F) << 14)
+                | (((file_bytes[pos + 2] as usize) & 0x7F) << 7)
+                | ((file_bytes[pos + 3] as usize) & 0x7F)
+        } else {
+            u32::from_be_bytes([
+                file_bytes[pos],
+                file_bytes[pos + 1],
+                file_bytes[pos + 2],
+                file_bytes[pos + 3],
+            ]) as usize
+                + 4
+        };
+        pos = pos.saturating_add(ext_size);
+    }
+
+    let mut sylt_lines: Option<Vec<LyricLine>> = None;
+    let mut uslt_text: Option<String> = None;
+
+    while pos + 10 <= tag_end {
+        let frame_id = &file_bytes[pos..pos + 4];
+        if frame_id == [0, 0, 0, 0] {
+            break;
+        }
+        let frame_size = if version == 4 {
+            (((file_bytes[pos + 4] as usize) & 0x7F) << 21)
+                | (((file_bytes[pos + 5] as usize) & 0x7F) << 14)
+                | (((file_bytes[pos + 6] as usize) & 0x7F) << 7)
+                | ((file_bytes[pos + 7] as usize) & 0x7F)
+        } else {
+            u32::from_be_bytes([
+                file_bytes[pos + 4],
+                file_bytes[pos + 5],
+                file_bytes[pos + 6],
+                file_bytes[pos + 7],
+            ]) as usize
+        };
+        if frame_size == 0 || pos + 10 + frame_size > tag_end {
+            break;
+        }
+        let payload = &file_bytes[pos + 10..pos + 10 + frame_size];
+        pos += 10 + frame_size;
+
+        if frame_id == b"SYLT" && sylt_lines.is_none() && payload.len() > 6 {
+            let encoding = payload[0];
+            let time_format = payload[4]; // 2 = milliseconds
+            if time_format == 2 {
+                let rest = &payload[6..];
+                if let Some((_, desc_end)) = id3_find_null_terminated(encoding, rest) {
+                    let mut cursor = &rest[desc_end..];
+                    let mut entries: Vec<(i64, String)> = Vec::new();
+                    while let Some((text_bytes, after_null)) =
+                        id3_find_null_terminated(encoding, cursor)
+                    {
+                        if after_null + 4 > cursor.len() {
+                            break;
+                        }
+                        let ts = u32::from_be_bytes([
+                            cursor[after_null],
+                            cursor[after_null + 1],
+                            cursor[after_null + 2],
+                            cursor[after_null + 3],
+                        ]) as i64;
+                        let text = id3_decode_text(encoding, text_bytes).trim().to_string();
+                        if !text.is_empty() {
+                            entries.push((ts, text));
+                        }
+                        cursor = &cursor[after_null + 4..];
+                    }
+                    if !entries.is_empty() {
+                        entries.sort_by_key(|(ts, _)| *ts);
+                        let mut lines = Vec::with_capacity(entries.len());
+                        for i in 0..entries.len() {
+                            let (start_ms, ref text) = entries[i];
+                            let end_ms = if i + 1 < entries.len() && entries[i + 1].0 > start_ms {
+                                entries[i + 1].0
+                            } else {
+                                start_ms + 4000
+                            };
+                            lines.push(LyricLine {
+                                text: text.clone(),
+                                start_ms,
+                                end_ms,
+                                words: Vec::new(),
+                            });
+                        }
+                        sylt_lines = Some(lines);
+                    }
+                }
+            }
+        } else if frame_id == b"USLT" && uslt_text.is_none() && payload.len() > 4 {
+            let encoding = payload[0];
+            let rest = &payload[4..];
+            if let Some((_, desc_end)) = id3_find_null_terminated(encoding, rest) {
+                let text = id3_decode_text(encoding, &rest[desc_end..])
+                    .trim()
+                    .to_string();
+                if !text.is_empty() {
+                    uslt_text = Some(text);
+                }
+            }
+        }
+    }
+
+    (sylt_lines, uslt_text)
+}
+
+fn local_track_path(track: &Track) -> Option<PathBuf> {
+    if track.source == "local" || track.id.starts_with("local:") {
+        let raw = track.id.strip_prefix("local:").unwrap_or(&track.id).trim();
+        if !raw.is_empty() {
+            let p = PathBuf::from(raw);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn read_local_synced_lyrics(track: &Track) -> Option<(String, String, Vec<LyricLine>, String)> {
+    let audio_path = local_track_path(track)?;
+
+    let lrc_path = audio_path.with_extension("lrc");
+    if lrc_path.is_file() {
+        if let Ok(bytes) = std::fs::read(&lrc_path) {
+            let content = String::from_utf8_lossy(&bytes).to_string();
+            let lines = parse_lrc_lines(&content);
+            if !lines.is_empty() {
+                let sync_type = if lines.iter().any(|l| !l.words.is_empty()) {
+                    "word"
+                } else {
+                    "line"
+                };
+                let plain = lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Some((
+                    "local-lrc".to_string(),
+                    sync_type.to_string(),
+                    lines,
+                    plain,
+                ));
+            }
+        }
+    }
+
+    let (sylt, _) = parse_id3_lyrics_from_file(&audio_path);
+    if let Some(lines) = sylt {
+        if !lines.is_empty() {
+            let plain = lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Some(("local-id3".to_string(), "line".to_string(), lines, plain));
+        }
+    }
+
+    None
+}
+
+fn read_local_plain_lyrics(track: &Track) -> Option<String> {
+    let audio_path = local_track_path(track)?;
+    let (_, uslt) = parse_id3_lyrics_from_file(&audio_path);
+    uslt
+}
+
+// ─── LyricsPlus (Apple Music / Musixmatch Word-Synced) ────────────────────────
+
+async fn fetch_lyricsplus(
+    http: &Client,
+    track: &Track,
+) -> Option<(String, String, Vec<LyricLine>, String)> {
+    let cleaned = clean_title(&track.title);
+    let artist = primary_artist(&track.artist);
+    let mut url = format!(
+        "https://lyricsplus.prjktla.workers.dev/v2/lyrics/get?title={}&artist={}",
+        urlencoding::encode(&cleaned),
+        urlencoding::encode(&artist)
+    );
+    if !track.album.trim().is_empty() {
+        url.push_str(&format!("&album={}", urlencoding::encode(&track.album)));
+    }
+    if track.duration_ms > 0 {
+        let dur_sec = (track.duration_ms as f64 / 1000.0).round() as i64;
+        url.push_str(&format!("&duration={dur_sec}"));
+    }
+
+    let resp = http
+        .get(&url)
+        .header("User-Agent", BROWSER_UA)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let data: Value = resp.json().await.ok()?;
+    let raw_lines = data.get("lyrics").and_then(|v| v.as_array())?;
+    if raw_lines.is_empty() {
+        return None;
+    }
+
+    let mut lines = Vec::with_capacity(raw_lines.len());
+    for item in raw_lines {
+        let text = item
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let start_ms = item.get("time").and_then(|v| v.as_i64()).unwrap_or(0);
+        let dur_ms = item.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
+
+        let mut words = Vec::new();
+        if let Some(syllabus) = item.get("syllabus").and_then(|v| v.as_array()) {
+            for w in syllabus {
+                let w_text = w.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                if w_text.is_empty() {
+                    continue;
+                }
+                let w_start = w.get("time").and_then(|v| v.as_i64()).unwrap_or(start_ms);
+                let w_dur = w.get("duration").and_then(|v| v.as_i64()).unwrap_or(200);
+                words.push(LyricWord {
+                    text: w_text.to_string(),
+                    start_ms: w_start,
+                    end_ms: w_start + w_dur.max(50),
+                });
+            }
+        }
+
+        let resolved_text = if !text.is_empty() {
+            text
+        } else {
+            words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<String>()
+                .trim()
+                .to_string()
+        };
+        if resolved_text.is_empty() {
+            continue;
+        }
+
+        let end_ms = if dur_ms > 0 {
+            start_ms + dur_ms
+        } else {
+            words
+                .last()
+                .map(|w| w.end_ms)
+                .unwrap_or(start_ms + 3000)
+        };
+
+        lines.push(LyricLine {
+            text: resolved_text,
+            start_ms,
+            end_ms: end_ms.max(start_ms + 200),
+            words,
+        });
+    }
+
+    if lines.len() < 3 {
+        return None;
+    }
+
+    let word_count = lines.iter().filter(|l| !l.words.is_empty()).count();
+    let (provider, sync_type) = if word_count >= 3 {
+        ("lyricsplus-word".to_string(), "word".to_string())
+    } else {
+        ("lyricsplus-line".to_string(), "line".to_string())
+    };
+    let plain_text = lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Some((provider, sync_type, lines, plain_text))
+}
+
+// ─── Kugou Synced Lyrics ──────────────────────────────────────────────────────
+
+async fn fetch_kugou_synced(
+    http: &Client,
+    track: &Track,
+) -> Option<(Vec<LyricLine>, String)> {
+    let cleaned = clean_title(&track.title);
+    let artist = primary_artist(&track.artist);
+    let keyword = format!("{cleaned} {artist}");
+    let mut search_url = format!(
+        "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword={}",
+        urlencoding::encode(&keyword)
+    );
+    if track.duration_ms > 0 {
+        search_url.push_str(&format!("&duration={}", track.duration_ms));
+    }
+
+    let resp = http
+        .get(&search_url)
+        .header("User-Agent", BROWSER_UA)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let json: Value = resp.json().await.ok()?;
+    let candidates = json.get("candidates").and_then(|v| v.as_array())?;
+
+    let norm_title = normalize_text(&cleaned);
+    let norm_artist = normalize_text(&artist);
+
+    let (_, id, accesskey) = candidates
+        .iter()
+        .filter_map(|c| {
+            let id = c.get("id")?.as_str()?.to_string();
+            let accesskey = c.get("accesskey")?.as_str()?.to_string();
+            let song = c.get("song").and_then(|v| v.as_str()).unwrap_or("");
+            let singer = c.get("singer").and_then(|v| v.as_str()).unwrap_or("");
+            let dur = c.get("duration").and_then(|v| v.as_i64());
+
+            if track.duration_ms > 0 {
+                if let Some(d) = dur {
+                    if (track.duration_ms - d).abs() > 12_000 {
+                        return None;
+                    }
+                }
+            }
+
+            let mut score = token_jaccard(&norm_title, &normalize_text(song)) * 55.0
+                + token_jaccard(&norm_artist, &normalize_text(singer)) * 35.0;
+            if !norm_artist.is_empty() && normalize_text(singer).contains(&norm_artist) {
+                score += 12.0;
+            }
+            if score >= 45.0 {
+                Some((score, id, accesskey))
+            } else {
+                None
+            }
+        })
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))?;
+
+    let dl_url = format!(
+        "https://lyrics.kugou.com/download?ver=1&client=pc&id={}&accesskey={}&fmt=lrc&charset=utf8",
+        urlencoding::encode(&id),
+        urlencoding::encode(&accesskey)
+    );
+    let dl_resp = http
+        .get(&dl_url)
+        .header("User-Agent", BROWSER_UA)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    if !dl_resp.status().is_success() {
+        return None;
+    }
+    let dl_json: Value = dl_resp.json().await.ok()?;
+    let b64 = dl_json.get("content").and_then(|v| v.as_str())?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .ok()?;
+    let lrc_text = String::from_utf8(decoded).ok()?;
+    let lines = parse_lrc_lines(&lrc_text);
+    if lines.len() < 3 {
+        return None;
+    }
+    let plain = lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((lines, plain))
+}
+
 // ─── Main Multi-Provider Lyrics Waterfall ─────────────────────────────────────
 
 pub async fn get_lyrics(
@@ -840,14 +1390,36 @@ pub async fn get_lyrics(
     };
 
     tracing::info!(
-        "[Lyrics] Starting 3-tier synced waterfall for '{}' by '{}' (cleaned='{}', force={})",
+        "[Lyrics] Starting multi-provider waterfall for '{}' by '{}' (cleaned='{}', force={})",
         track.title,
         track.artist,
         cleaned,
         force_refresh
     );
 
-    // Tier 1: Spotify Color-Lyrics API (official millisecond-synced lyrics when Spotify ID & token available)
+    // 1. Local .lrc sidecar / ID3 SYLT (highest priority for local files)
+    if track.source == "local" || track.id.starts_with("local:") {
+        if let Some((provider, sync_type, lines, plain_text)) = read_local_synced_lyrics(track) {
+            let data = LyricsData {
+                track_id: track.id.clone(),
+                provider,
+                sync_type,
+                lines,
+                plain_text,
+                offset_ms,
+            };
+            let _ = db.save_lyrics(&data);
+            tracing::info!(
+                "[Lyrics] Hit local synced ({}) for '{}' ({} lines)",
+                data.provider,
+                track.title,
+                data.lines.len()
+            );
+            return Ok(data);
+        }
+    }
+
+    // 2. Spotify Color-Lyrics API
     if let Some(ref sid) = track.spotify_id {
         if let Some((lines, plain_text)) =
             fetch_spotify_color_lyrics(db, http, sid, track.duration_ms).await
@@ -862,7 +1434,7 @@ pub async fn get_lyrics(
             };
             let _ = db.save_lyrics(&data);
             tracing::info!(
-                "[Lyrics] Hit Tier 1 (spotify-color-lyrics) for '{}' ({} lines)",
+                "[Lyrics] Hit spotify-color-lyrics for '{}' ({} lines)",
                 track.title,
                 data.lines.len()
             );
@@ -870,7 +1442,7 @@ pub async fn get_lyrics(
         }
     }
 
-    // Step 1: LRCLIB (/api/get exact, then cleaned /api/get, then /api/search)
+    // 3. LRCLIB (/api/get exact, then cleaned /api/get, then /api/search)
     let mut lrclib_hit = fetch_lrclib_get(
         http,
         &track.title,
@@ -907,7 +1479,7 @@ pub async fn get_lyrics(
         }
     }
 
-    // Step 1a: LRCLIB word-synced YAML `lyricsfile`
+    // 3a. LRCLIB word-synced YAML `lyricsfile`
     if let Some(ref lrc) = lrclib_hit {
         if lrc.has_word_sync {
             if let Some(ref yaml_str) = lrc.lyricsfile {
@@ -929,7 +1501,7 @@ pub async fn get_lyrics(
                     };
                     let _ = db.save_lyrics(&data);
                     tracing::info!(
-                        "[Lyrics] Hit Step 1 (lrclib-word) for '{}' ({} lines)",
+                        "[Lyrics] Hit lrclib-word for '{}' ({} lines)",
                         track.title,
                         data.lines.len()
                     );
@@ -939,7 +1511,27 @@ pub async fn get_lyrics(
         }
     }
 
-    // Step 2: NetEase Cloud Music YRC (word-synced!)
+    // 4. LyricsPlus (Apple Music / Musixmatch word/line synced)
+    if let Some((provider, sync_type, lines, plain_text)) = fetch_lyricsplus(http, track).await {
+        let data = LyricsData {
+            track_id: track.id.clone(),
+            provider,
+            sync_type,
+            lines,
+            plain_text,
+            offset_ms,
+        };
+        let _ = db.save_lyrics(&data);
+        tracing::info!(
+            "[Lyrics] Hit {} for '{}' ({} lines)",
+            data.provider,
+            track.title,
+            data.lines.len()
+        );
+        return Ok(data);
+    }
+
+    // 5. NetEase Cloud Music YRC (word-synced!)
     if let Some(yrc_lines) = fetch_netease_yrc(http, track).await {
         let plain_text = yrc_lines
             .iter()
@@ -956,14 +1548,14 @@ pub async fn get_lyrics(
         };
         let _ = db.save_lyrics(&data);
         tracing::info!(
-            "[Lyrics] Hit Step 2 (netease-yrc) for '{}' ({} lines)",
+            "[Lyrics] Hit netease-yrc for '{}' ({} lines)",
             track.title,
             data.lines.len()
         );
         return Ok(data);
     }
 
-    // Step 3: LRCLIB line-synced (.lrc)
+    // 6. LRCLIB line-synced (.lrc)
     if let Some(ref lrc) = lrclib_hit {
         if let Some(ref synced) = lrc.synced_lyrics {
             let lines = parse_lrc_lines(synced);
@@ -985,7 +1577,7 @@ pub async fn get_lyrics(
                 };
                 let _ = db.save_lyrics(&data);
                 tracing::info!(
-                    "[Lyrics] Hit Step 3 (lrclib-line) for '{}' ({} lines)",
+                    "[Lyrics] Hit lrclib-line for '{}' ({} lines)",
                     track.title,
                     data.lines.len()
                 );
@@ -994,7 +1586,42 @@ pub async fn get_lyrics(
         }
     }
 
-    // Step 4: YouTube Music Lyrics (if ytm_video_id is known or matched)
+    // 7. Kugou synced (.lrc)
+    if let Some((lines, plain_text)) = fetch_kugou_synced(http, track).await {
+        let data = LyricsData {
+            track_id: track.id.clone(),
+            provider: "kugou-line".to_string(),
+            sync_type: "line".to_string(),
+            lines,
+            plain_text,
+            offset_ms,
+        };
+        let _ = db.save_lyrics(&data);
+        tracing::info!(
+            "[Lyrics] Hit kugou-line for '{}' ({} lines)",
+            track.title,
+            data.lines.len()
+        );
+        return Ok(data);
+    }
+
+    // 8a. Local ID3 USLT plain fallback
+    if track.source == "local" || track.id.starts_with("local:") {
+        if let Some(plain_text) = read_local_plain_lyrics(track) {
+            let data = LyricsData {
+                track_id: track.id.clone(),
+                provider: "local-id3".to_string(),
+                sync_type: "plain".to_string(),
+                lines: Vec::new(),
+                plain_text,
+                offset_ms,
+            };
+            let _ = db.save_lyrics(&data);
+            return Ok(data);
+        }
+    }
+
+    // 8b. YouTube Music Lyrics (if ytm_video_id is known or matched)
     let ytm_vid = track.ytm_video_id.clone().or_else(|| {
         db.get_audio_match(&track.id)
             .ok()
@@ -1014,16 +1641,13 @@ pub async fn get_lyrics(
                     offset_ms,
                 };
                 let _ = db.save_lyrics(&data);
-                tracing::info!(
-                    "[Lyrics] Hit Step 4 (ytm-plain) for '{}'",
-                    track.title
-                );
+                tracing::info!("[Lyrics] Hit ytm-plain for '{}'", track.title);
                 return Ok(data);
             }
         }
     }
 
-    // Step 5: LRCLIB plain / instrumental / none (never fake-sync plain lyrics)
+    // 8c. LRCLIB plain / instrumental / none
     let data = if let Some(lrc) = lrclib_hit {
         if let Some(plain) = lrc.plain_lyrics.filter(|p| !p.trim().is_empty()) {
             LyricsData {
@@ -1072,6 +1696,1007 @@ pub async fn get_lyrics(
         data.sync_type
     );
     Ok(data)
+}
+
+// ─── Runtime AI API Key Resolution (AES-256-GCM + Fallbacks) ──────────────────
+
+fn decrypt_local_gcm_key(encrypted: &str, antigravity_dir: &Path) -> Result<String, String> {
+    let b64_payload = encrypted
+        .strip_prefix("local-gcm:")
+        .ok_or_else(|| "Missing local-gcm: prefix".to_string())?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(b64_payload.trim())
+        .map_err(|e| format!("Failed to decode local-gcm base64: {e}"))?;
+    if raw.len() < 28 {
+        return Err("Truncated local-gcm ciphertext".to_string());
+    }
+    let key_path = antigravity_dir.join(".model-credentials-key");
+    let key_bytes = std::fs::read(&key_path)
+        .map_err(|e| format!("Failed to read {}: {e}", key_path.display()))?;
+    if key_bytes.len() != 32 {
+        return Err("Invalid .model-credentials-key length (expected 32 bytes)".to_string());
+    }
+
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+        .map_err(|e| format!("Failed to init AES-256-GCM cipher: {e}"))?;
+    let nonce = Nonce::from_slice(&raw[0..12]);
+    // custom_models.json layout: iv[0..12] || auth_tag[12..28] || ciphertext[28..]
+    // aes-gcm crate expects: ciphertext || auth_tag
+    let mut ct_and_tag = Vec::with_capacity(raw.len() - 12);
+    ct_and_tag.extend_from_slice(&raw[28..]);
+    ct_and_tag.extend_from_slice(&raw[12..28]);
+
+    let plain = cipher
+        .decrypt(nonce, ct_and_tag.as_slice())
+        .map_err(|e| format!("AES-256-GCM decryption failed: {e}"))?;
+    let decoded = String::from_utf8(plain)
+        .map_err(|e| format!("Decrypted key is not valid UTF-8: {e}"))?
+        .trim()
+        .to_string();
+    if decoded.is_empty() {
+        Err("Decrypted API key is empty".to_string())
+    } else {
+        Ok(decoded)
+    }
+}
+
+pub fn resolve_ai_api_key(db: &Database) -> Result<(String, String), String> {
+    let base_url = db
+        .get_setting("ai_base_url")
+        .ok()
+        .flatten()
+        .map(|s| {
+            s.trim()
+                .trim_end_matches('/')
+                .trim_end_matches("/chat/completions")
+                .trim_end_matches('/')
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("AETHER_AI_BASE_URL")
+                .ok()
+                .map(|s| {
+                    s.trim()
+                        .trim_end_matches('/')
+                        .trim_end_matches("/chat/completions")
+                        .trim_end_matches('/')
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_AI_BASE_URL.to_string());
+
+    let host_needle = base_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("ai.elhadary.cfd")
+        .to_ascii_lowercase();
+
+    // Primary: %USERPROFILE%\.gemini\antigravity\custom_models.json
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let ag_dir = PathBuf::from(home).join(".gemini").join("antigravity");
+        let cfg_path = ag_dir.join("custom_models.json");
+        if let Ok(raw_json) = std::fs::read_to_string(&cfg_path) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw_json) {
+                let models_arr = parsed
+                    .get("models")
+                    .and_then(|v| v.as_array())
+                    .or_else(|| parsed.as_array());
+                if let Some(models) = models_arr {
+                    for entry in models {
+                        let api_url = entry
+                            .get("apiUrl")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if !api_url.contains(&host_needle) && !api_url.contains("ai.elhadary.cfd") {
+                            continue;
+                        }
+                        if let Some(raw_key) = entry.get("apiKey").and_then(|v| v.as_str()) {
+                            let trimmed = raw_key.trim();
+                            if trimmed.starts_with("local-gcm:") {
+                                match decrypt_local_gcm_key(trimmed, &ag_dir) {
+                                    Ok(key) => return Ok((base_url, key)),
+                                    Err(e) => {
+                                        tracing::warn!("[LyricsAI] Failed to decrypt custom_models.json key: {e}");
+                                    }
+                                }
+                            } else if !trimmed.is_empty()
+                                && trimmed != "none"
+                                && !trimmed.starts_with("enc:")
+                            {
+                                return Ok((base_url, trimmed.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback 1: SQLite settings `ai_api_key`
+    if let Ok(Some(saved)) = db.get_setting("ai_api_key") {
+        let trimmed = saved.trim();
+        if !trimmed.is_empty() {
+            return Ok((base_url, trimmed.to_string()));
+        }
+    }
+
+    // Fallback 2: Environment variables
+    for env_key in ["AETHER_AI_API_KEY", "OPENAI_API_KEY"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Ok((base_url, trimmed.to_string()));
+            }
+        }
+    }
+
+    Err("AI API key not configured (checked custom_models.json, Settings, and env).".to_string())
+}
+
+// ─── AI Hybrid Word-Sync (gemini-transcribe-1 + gemini-helium) ────────────────
+
+fn strip_code_fences(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("```") {
+        return trimmed.to_string();
+    }
+    let mut lines: Vec<&str> = trimmed.lines().collect();
+    if !lines.is_empty() && lines[0].trim_start().starts_with("```") {
+        lines.remove(0);
+    }
+    if !lines.is_empty() && lines[lines.len() - 1].trim() == "```" {
+        lines.pop();
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn audio_format_from_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp3") => "mp3",
+        Some("webm") => "webm",
+        Some("ogg") | Some("opus") => "ogg",
+        Some("wav") => "wav",
+        Some("flac") => "flac",
+        _ => "m4a",
+    }
+}
+
+fn audio_mime_from_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp3") => "audio/mpeg",
+        Some("webm") => "audio/webm",
+        Some("ogg") | Some("opus") => "audio/ogg",
+        Some("wav") => "audio/wav",
+        Some("flac") => "audio/flac",
+        _ => "audio/mp4",
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TranscribeVerboseResponse {
+    #[serde(default)]
+    words: Vec<TranscribeWord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TranscribeWord {
+    #[serde(default)]
+    word: String,
+    #[serde(default)]
+    start: f64,
+    #[serde(default)]
+    end: f64,
+}
+
+struct NormalizedWord {
+    text: String,
+    start_ms: i64,
+    end_ms: i64,
+}
+
+fn flush_word_line(buf: &mut Vec<NormalizedWord>, out: &mut Vec<LyricLine>) {
+    if buf.is_empty() {
+        return;
+    }
+    let start_ms = buf.first().map(|w| w.start_ms).unwrap_or(0);
+    let end_ms = buf.last().map(|w| w.end_ms).unwrap_or(start_ms + 50);
+    let text = buf
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let last_idx = buf.len() - 1;
+    let words: Vec<LyricWord> = buf
+        .drain(..)
+        .enumerate()
+        .map(|(i, w)| LyricWord {
+            text: if i < last_idx {
+                format!("{} ", w.text)
+            } else {
+                w.text
+            },
+            start_ms: w.start_ms,
+            end_ms: w.end_ms,
+        })
+        .collect();
+    out.push(LyricLine {
+        text,
+        start_ms,
+        end_ms,
+        words,
+    });
+}
+
+fn group_transcribed_words_into_lines(words: Vec<TranscribeWord>) -> Vec<LyricLine> {
+    let mut out = Vec::new();
+    let mut current: Vec<NormalizedWord> = Vec::new();
+
+    for raw in words {
+        let trimmed = raw.word.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let start_ms = (raw.start.max(0.0) * 1000.0).round() as i64;
+        let end_ms = ((raw.end.max(0.0) * 1000.0).round() as i64).max(start_ms + 50);
+
+        if let Some(prev) = current.last() {
+            let pause_ms = start_ms - prev.end_ms;
+            let prev_has_clause_punct = prev.text.ends_with(',')
+                || prev.text.ends_with('，')
+                || prev.text.ends_with(';')
+                || prev.text.ends_with('；');
+            if pause_ms > 600 || current.len() >= 10 || (current.len() >= 5 && prev_has_clause_punct)
+            {
+                flush_word_line(&mut current, &mut out);
+            }
+        }
+
+        let ends_sentence = trimmed.ends_with('.')
+            || trimmed.ends_with('!')
+            || trimmed.ends_with('?')
+            || trimmed.ends_with('。')
+            || trimmed.ends_with('！')
+            || trimmed.ends_with('？');
+
+        current.push(NormalizedWord {
+            text: trimmed.to_string(),
+            start_ms,
+            end_ms,
+        });
+
+        if ends_sentence {
+            flush_word_line(&mut current, &mut out);
+        }
+    }
+
+    flush_word_line(&mut current, &mut out);
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct HybridCleanupResponse {
+    lines: Vec<String>,
+}
+
+fn remap_line_words(line: &LyricLine, corrected_text: &str) -> LyricLine {
+    let trimmed = corrected_text.trim();
+    if trimmed.is_empty() {
+        return line.clone();
+    }
+    let new_tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if new_tokens.is_empty() {
+        return line.clone();
+    }
+
+    let last_idx = new_tokens.len() - 1;
+    let new_words: Vec<LyricWord> = if new_tokens.len() == line.words.len() {
+        new_tokens
+            .iter()
+            .enumerate()
+            .map(|(i, tok)| {
+                let orig = &line.words[i];
+                LyricWord {
+                    text: if i < last_idx {
+                        format!("{tok} ")
+                    } else {
+                        (*tok).to_string()
+                    },
+                    start_ms: orig.start_ms,
+                    end_ms: orig.end_ms,
+                }
+            })
+            .collect()
+    } else {
+        let span_start = line
+            .words
+            .first()
+            .map(|w| w.start_ms)
+            .unwrap_or(line.start_ms);
+        let raw_span_end = line
+            .words
+            .last()
+            .map(|w| w.end_ms)
+            .unwrap_or(line.end_ms);
+        let min_span = (new_tokens.len() as i64) * 50;
+        let span_end = raw_span_end.max(span_start + min_span);
+        let total_dur = (span_end - span_start) as f64;
+
+        let weights: Vec<usize> = new_tokens
+            .iter()
+            .map(|tok| tok.chars().count().max(1))
+            .collect();
+        let total_weight: f64 = weights.iter().sum::<usize>().max(1) as f64;
+
+        let mut cursor_weight = 0usize;
+        let mut out = Vec::with_capacity(new_tokens.len());
+        let mut prev_end = span_start;
+
+        for (i, tok) in new_tokens.iter().enumerate() {
+            let w_start = if i == 0 { span_start } else { prev_end };
+            cursor_weight += weights[i];
+            let w_end = if i == last_idx {
+                span_end.max(w_start + 30)
+            } else {
+                let frac = (cursor_weight as f64) / total_weight;
+                let est = span_start + (total_dur * frac).round() as i64;
+                est.max(w_start + 30).min(span_end)
+            };
+            prev_end = w_end;
+            out.push(LyricWord {
+                text: if i < last_idx {
+                    format!("{tok} ")
+                } else {
+                    (*tok).to_string()
+                },
+                start_ms: w_start,
+                end_ms: w_end,
+            });
+        }
+        out
+    };
+
+    let start_ms = new_words
+        .first()
+        .map(|w| w.start_ms)
+        .unwrap_or(line.start_ms);
+    let end_ms = new_words
+        .last()
+        .map(|w| w.end_ms)
+        .unwrap_or(line.end_ms)
+        .max(start_ms + 50);
+
+    LyricLine {
+        text: new_tokens.join(" "),
+        start_ms,
+        end_ms,
+        words: new_words,
+    }
+}
+
+async fn cleanup_transcribed_lines_with_helium(
+    http: &Client,
+    base_url: &str,
+    api_key: &str,
+    track: &Track,
+    lines: &[LyricLine],
+    existing_plain_lyrics: Option<&str>,
+) -> Result<Vec<LyricLine>, String> {
+    if lines.is_empty() {
+        return Err("No lines to clean up".to_string());
+    }
+
+    let numbered_lines: Vec<String> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("{}: ({} words) {}", i, l.words.len(), l.text))
+        .collect();
+
+    let ref_section = match existing_plain_lyrics
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(plain) => {
+            let truncated: String = plain.chars().take(12_000).collect();
+            format!("\n\nReference plain lyrics (use these to fix misheard words where they match):\n{truncated}")
+        }
+        None => String::new(),
+    };
+
+    let prompt = format!(
+        "You are a music lyrics editor cleaning up a speech-to-text transcription of a song.\n\
+         Track: \"{}\" by \"{}\"\n\
+         Rules:\n\
+         1. Fix misheard, garbled, or phonetically mangled lyrics caused by singing, heavy bass, ad-libs, slang, or Arabic/English code-switching.\n\
+         2. Preserve the EXACT number of lines ({}) and keep each line aligned to the same sung phrase and approximate word count so word-level timestamps stay accurate.\n\
+         3. Keep the original language(s) of each line (do not translate). Do not merge, split, add, or drop lines.\n\
+         4. Return ONLY strict JSON with the exact schema: {{\"lines\": [\"corrected line 0\", \"corrected line 1\", ...]}} where `lines` has EXACTLY {} strings.{}\n\n\
+         Transcribed lines:\n{}",
+        track.title,
+        track.artist,
+        lines.len(),
+        lines.len(),
+        ref_section,
+        numbered_lines.join("\n")
+    );
+
+    let endpoint = format!("{base_url}/chat/completions");
+    let body = json!({
+        "model": "gemini-helium",
+        "temperature": 0.15,
+        "response_format": { "type": "json_object" },
+        "messages": [{
+            "role": "user",
+            "content": prompt
+        }]
+    });
+
+    tracing::info!(
+        "[LyricsAI] Running gemini-helium cleanup pass for '{}' ({} lines)",
+        track.title,
+        lines.len()
+    );
+
+    let resp = http
+        .post(&endpoint)
+        .bearer_auth(api_key)
+        .header("User-Agent", AETHER_AI_UA)
+        .header("Content-Type", "application/json")
+        .timeout(Duration::from_secs(60))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("gemini-helium cleanup request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "gemini-helium cleanup returned HTTP {}: {}",
+            status,
+            err_body.chars().take(240).collect::<String>()
+        ));
+    }
+
+    let resp_json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse gemini-helium cleanup HTTP JSON: {e}"))?;
+
+    let content = resp_json
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "gemini-helium cleanup returned empty content".to_string())?;
+
+    let cleaned_json = strip_code_fences(content);
+    let parsed: HybridCleanupResponse = serde_json::from_str(&cleaned_json)
+        .map_err(|e| format!("gemini-helium cleanup JSON parse error: {e}"))?;
+
+    if parsed.lines.len() != lines.len() {
+        return Err(format!(
+            "gemini-helium cleanup line count mismatch: expected {}, got {}",
+            lines.len(),
+            parsed.lines.len()
+        ));
+    }
+
+    let merged: Vec<LyricLine> = lines
+        .iter()
+        .zip(parsed.lines.iter())
+        .map(|(orig, corrected)| remap_line_words(orig, corrected))
+        .collect();
+
+    Ok(merged)
+}
+
+pub async fn ai_word_sync_lyrics(
+    http: &Client,
+    db: &Database,
+    track: &Track,
+    audio_path: &Path,
+    existing: &LyricsData,
+) -> Result<LyricsData, String> {
+    let (base_url, api_key) = resolve_ai_api_key(db)?;
+
+    let audio_bytes = tokio::fs::read(audio_path)
+        .await
+        .map_err(|e| format!("Failed to read audio file for AI sync: {e}"))?;
+    if audio_bytes.is_empty() {
+        return Err("Cached audio file is empty".to_string());
+    }
+    if audio_bytes.len() > MAX_AI_AUDIO_BYTES {
+        return Err(format!(
+            "Audio file is too large for AI sync ({:.1} MB > 25 MB limit)",
+            audio_bytes.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+
+    let existing_plain_lyrics: Option<String> = {
+        let pt = existing.plain_text.trim();
+        if !pt.is_empty() {
+            Some(pt.to_string())
+        } else if !existing.lines.is_empty() {
+            let joined = existing
+                .lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if joined.trim().is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        } else {
+            None
+        }
+    };
+
+    // Primary path: gemini-transcribe-1 via /audio/transcriptions (true word-level timestamps)
+    let transcribe_endpoint = format!("{base_url}/audio/transcriptions");
+    let mime_str = audio_mime_from_path(audio_path);
+    let file_name = audio_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("audio.m4a")
+        .to_string();
+
+    match reqwest::multipart::Part::bytes(audio_bytes.clone())
+        .file_name(file_name)
+        .mime_str(mime_str)
+    {
+        Ok(file_part) => {
+            let form = reqwest::multipart::Form::new()
+                .part("file", file_part)
+                .text("model", "gemini-transcribe-1")
+                .text("response_format", "verbose_json")
+                .text("timestamp_granularities[]", "word")
+                .text("timestamp_granularities[]", "segment")
+                .text("word_timestamps", "true");
+
+            tracing::info!(
+                "[LyricsAI] Calling {} (model=gemini-transcribe-1) for '{}' ({:.2} MB, mime={})",
+                transcribe_endpoint,
+                track.title,
+                audio_bytes.len() as f64 / (1024.0 * 1024.0),
+                mime_str
+            );
+
+            match http
+                .post(&transcribe_endpoint)
+                .bearer_auth(&api_key)
+                .header("User-Agent", AETHER_AI_UA)
+                .timeout(Duration::from_secs(120))
+                .multipart(form)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    match resp.json::<TranscribeVerboseResponse>().await {
+                        Ok(parsed) => {
+                            let raw_lines = group_transcribed_words_into_lines(parsed.words);
+                            if !raw_lines.is_empty()
+                                && raw_lines.iter().any(|l| !l.words.is_empty())
+                            {
+                                let (lines, provider) = match cleanup_transcribed_lines_with_helium(
+                                    http,
+                                    &base_url,
+                                    &api_key,
+                                    track,
+                                    &raw_lines,
+                                    existing_plain_lyrics.as_deref(),
+                                )
+                                .await
+                                {
+                                    Ok(cleaned) => (cleaned, "ai-hybrid".to_string()),
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "[LyricsAI] gemini-helium cleanup pass failed for '{}': {e}; keeping raw gemini-transcribe-1 output",
+                                            track.title
+                                        );
+                                        (raw_lines, "gemini-transcribe-1".to_string())
+                                    }
+                                };
+
+                                let plain_text = lines
+                                    .iter()
+                                    .map(|l| l.text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let offset_ms = db.get_lyrics_offset(&track.id).unwrap_or(0);
+                                let word_count: usize = lines.iter().map(|l| l.words.len()).sum();
+                                let data = LyricsData {
+                                    track_id: track.id.clone(),
+                                    provider,
+                                    sync_type: "word".to_string(),
+                                    lines,
+                                    plain_text,
+                                    offset_ms,
+                                };
+                                db.save_lyrics(&data)?;
+                                let _ = db.delete_lyrics_translations(&track.id);
+                                tracing::info!(
+                                    "[LyricsAI] Saved {} word-synced lyrics for '{}' ({} lines, {} words)",
+                                    data.provider,
+                                    track.title,
+                                    data.lines.len(),
+                                    word_count
+                                );
+                                return Ok(data);
+                            } else {
+                                tracing::warn!(
+                                    "[LyricsAI] gemini-transcribe-1 returned no word timestamps for '{}'; falling back to chat/completions",
+                                    track.title
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "[LyricsAI] Failed to parse gemini-transcribe-1 response: {e}; falling back to chat/completions"
+                            );
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let err_body = resp.text().await.unwrap_or_default();
+                    tracing::warn!(
+                        "[LyricsAI] gemini-transcribe-1 returned HTTP {}: {}; falling back to chat/completions",
+                        status,
+                        err_body.chars().take(240).collect::<String>()
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "[LyricsAI] gemini-transcribe-1 request failed: {e}; falling back to chat/completions"
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                "[LyricsAI] Failed to build multipart audio payload ({mime_str}): {e}; falling back to chat/completions"
+            );
+        }
+    }
+
+    // Automatic fallback: gemini-helium / gemini-3.8-flash via /chat/completions
+    let format_str = audio_format_from_path(audio_path);
+    let b64_audio = base64::engine::general_purpose::STANDARD.encode(&audio_bytes);
+
+    let existing_clean = existing_plain_lyrics
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (prompt, provider_name) = if let Some(plain) = existing_clean {
+        (
+            format!(
+                "Align these exact lyrics to the audio timestamps. Return ONLY valid LRC format `[mm:ss.xx] line` with one timestamped line per lyric line. Do not add commentary or markdown fences.\n\nLyrics:\n{plain}"
+            ),
+            "ai-sync",
+        )
+    } else {
+        (
+            "Transcribe the sung lyrics in this audio in their original language with accurate timestamps. Return ONLY valid LRC format `[mm:ss.xx] line`. Do not add commentary or markdown fences."
+                .to_string(),
+            "ai-transcribe",
+        )
+    };
+
+    let endpoint = format!("{base_url}/chat/completions");
+    let models_to_try = ["gemini-helium", "gemini-3.8-flash"];
+    let mut last_err = String::new();
+    let mut parsed_lines: Vec<LyricLine> = Vec::new();
+
+    for model_id in models_to_try {
+        let body = json!({
+            "model": model_id,
+            "temperature": 0.1,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": b64_audio,
+                            "format": format_str
+                        }
+                    },
+                    {
+                        "type": "text",
+                        "text": prompt
+                    }
+                ]
+            }]
+        });
+
+        tracing::info!(
+            "[LyricsAI] Calling {} (model={}, {}) for '{}' ({:.2} MB, format={})",
+            endpoint,
+            model_id,
+            provider_name,
+            track.title,
+            audio_bytes.len() as f64 / (1024.0 * 1024.0),
+            format_str
+        );
+
+        let resp = match http
+            .post(&endpoint)
+            .bearer_auth(&api_key)
+            .header("User-Agent", AETHER_AI_UA)
+            .header("Content-Type", "application/json")
+            .timeout(Duration::from_secs(120))
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("AI transcription request failed ({model_id}): {e}");
+                tracing::warn!("[LyricsAI] {last_err}");
+                continue;
+            }
+        };
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            last_err = format!(
+                "AI transcription API ({model_id}) returned HTTP {}: {}",
+                status,
+                err_body.chars().take(240).collect::<String>()
+            );
+            tracing::warn!("[LyricsAI] {last_err}");
+            continue;
+        }
+
+        let resp_json: Value = match resp.json().await {
+            Ok(j) => j,
+            Err(e) => {
+                last_err = format!("Failed to parse AI transcription response ({model_id}): {e}");
+                tracing::warn!("[LyricsAI] {last_err}");
+                continue;
+            }
+        };
+
+        let Some(content) = resp_json
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+        else {
+            last_err = format!("AI transcription ({model_id}) returned empty content");
+            tracing::warn!("[LyricsAI] {last_err}");
+            continue;
+        };
+
+        let cleaned_lrc = strip_code_fences(content);
+        let lines = parse_lrc_lines(&cleaned_lrc);
+        if lines.is_empty() {
+            let preview: String = cleaned_lrc.chars().take(120).collect();
+            last_err = format!(
+                "AI ({model_id}) did not return valid timestamped LRC lines (preview: {preview})"
+            );
+            tracing::warn!("[LyricsAI] {last_err}");
+            continue;
+        }
+
+        parsed_lines = lines;
+        break;
+    }
+
+    if parsed_lines.is_empty() {
+        return Err(if last_err.is_empty() {
+            "AI did not return valid timestamped LRC lines".to_string()
+        } else {
+            last_err
+        });
+    }
+    let lines = parsed_lines;
+
+    let plain_text = lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let offset_ms = db.get_lyrics_offset(&track.id).unwrap_or(0);
+    let sync_type = if lines.iter().any(|l| !l.words.is_empty()) {
+        "word".to_string()
+    } else {
+        "line".to_string()
+    };
+
+    let data = LyricsData {
+        track_id: track.id.clone(),
+        provider: provider_name.to_string(),
+        sync_type,
+        lines,
+        plain_text,
+        offset_ms,
+    };
+
+    db.save_lyrics(&data)?;
+    let _ = db.delete_lyrics_translations(&track.id);
+    tracing::info!(
+        "[LyricsAI] Saved {} for '{}' ({} lines)",
+        data.provider,
+        track.title,
+        data.lines.len()
+    );
+    Ok(data)
+}
+
+// ─── Live Translation & Romanization (gemini-helium) ──────────────────────────
+
+pub async fn translate_lyrics(
+    http: &Client,
+    db: &Database,
+    track_id: &str,
+    lines: &[LyricLine],
+    target_lang: &str,
+    mode: &str,
+) -> Result<LyricsTranslationResult, String> {
+    let norm_mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "translate" => "translate",
+        "romanize" => "romanize",
+        "both" => "both",
+        other => return Err(format!("Unsupported translation mode: {other}")),
+    };
+    let norm_lang = target_lang.trim().to_ascii_lowercase();
+    if norm_lang.is_empty() {
+        return Err("Target language cannot be empty".to_string());
+    }
+
+    if let Ok(Some(cached)) = db.get_lyrics_translation(track_id, &norm_lang) {
+        let mode_matches = cached.mode == norm_mode || cached.mode == "both";
+        let len_matches =
+            cached.translations.len() == lines.len() || cached.romanizations.len() == lines.len();
+        if mode_matches && len_matches {
+            return Ok(cached);
+        }
+    }
+
+    if lines.is_empty() {
+        return Ok(LyricsTranslationResult {
+            track_id: track_id.to_string(),
+            target_lang: norm_lang,
+            mode: norm_mode.to_string(),
+            translations: Vec::new(),
+            romanizations: Vec::new(),
+        });
+    }
+
+    let (base_url, api_key) = resolve_ai_api_key(db)?;
+    let numbered: Vec<String> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("{}: {}", i, l.text))
+        .collect();
+
+    let instruction = match norm_mode {
+        "translate" => format!(
+            "Translate each numbered lyric line into language code '{norm_lang}'. Return ONLY strict JSON: {{\"translations\": [...], \"romanizations\": []}} where `translations` has EXACTLY {} elements (use null for empty/instrumental lines).",
+            lines.len()
+        ),
+        "romanize" => format!(
+            "Provide phonetic Latin-script romanization for each numbered lyric line (for Arabic, Korean, Russian, Japanese, Chinese, etc.; use null if already Latin or empty). Return ONLY strict JSON: {{\"translations\": [], \"romanizations\": [...]}} where `romanizations` has EXACTLY {} elements.",
+            lines.len()
+        ),
+        _ => format!(
+            "For each numbered lyric line, provide BOTH a translation into language code '{norm_lang}' AND a phonetic Latin-script romanization (use null for romanization if already Latin, and null for empty/instrumental lines). Return ONLY strict JSON: {{\"translations\": [...], \"romanizations\": [...]}} where BOTH arrays have EXACTLY {} elements.",
+            lines.len()
+        ),
+    };
+
+    let body = json!({
+        "model": "gemini-helium",
+        "temperature": 0.2,
+        "response_format": { "type": "json_object" },
+        "messages": [{
+            "role": "user",
+            "content": format!("{instruction}\n\nLines:\n{}", numbered.join("\n"))
+        }]
+    });
+
+    let endpoint = format!("{base_url}/chat/completions");
+    tracing::info!(
+        "[LyricsAI] Translating {} lines for track_id={} (lang={}, mode={})",
+        lines.len(),
+        track_id,
+        norm_lang,
+        norm_mode
+    );
+
+    let resp = http
+        .post(&endpoint)
+        .bearer_auth(&api_key)
+        .header("User-Agent", AETHER_AI_UA)
+        .header("Content-Type", "application/json")
+        .timeout(Duration::from_secs(60))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("AI translation request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "AI translation API returned HTTP {}: {}",
+            status,
+            err_body.chars().take(240).collect::<String>()
+        ));
+    }
+
+    let resp_json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse AI translation response: {e}"))?;
+    let content = resp_json
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "AI translation returned empty content".to_string())?;
+
+    let cleaned_json = strip_code_fences(content);
+    let parsed: Value = serde_json::from_str(&cleaned_json)
+        .map_err(|e| format!("AI translation JSON parse error: {e}"))?;
+
+    let extract_vec = |field: &str, expect_len: usize| -> Vec<Option<String>> {
+        let mut out: Vec<Option<String>> = parsed
+            .get(field)
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !out.is_empty() {
+            out.resize(expect_len, None);
+        }
+        out
+    };
+
+    let translations = if norm_mode == "translate" || norm_mode == "both" {
+        extract_vec("translations", lines.len())
+    } else {
+        Vec::new()
+    };
+    let romanizations = if norm_mode == "romanize" || norm_mode == "both" {
+        extract_vec("romanizations", lines.len())
+    } else {
+        Vec::new()
+    };
+
+    let result = LyricsTranslationResult {
+        track_id: track_id.to_string(),
+        target_lang: norm_lang,
+        mode: norm_mode.to_string(),
+        translations,
+        romanizations,
+    };
+
+    db.save_lyrics_translation(&result)?;
+    Ok(result)
 }
 
 // ─── Release Date Enricher (Spotify Embed + iTunes Search API) ────────────────

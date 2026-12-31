@@ -17,23 +17,40 @@ pub fn show(app: &mut AetherApp, ui: &mut Ui, frame_info: &FrameInfo) {
     ui.space(8.0);
 
     let total_w = ui.available_width();
-    let nav_w = 196.0;
-    let body_w = (total_w - nav_w - 20.0).max(320.0);
+    let compact_rail = total_w < 680.0;
+    let nav_w = if compact_rail { 52.0 } else { 196.0 };
+    let gap = if compact_rail { 12.0 } else { 20.0 };
+    let body_w = (total_w - nav_w - gap).max(260.0);
 
-    // Top-aligned 2-column Settings layout (nav rail pinned to top!)
+    // Top-aligned 2-column Settings layout with responsive icon-rail collapse
     let top_y = ui.cursor.y;
     let left_x = ui.cursor.x;
     let nav_rect = rect(left_x, top_y, nav_w, 420.0);
-    let body_rect = rect(left_x + nav_w + 20.0, top_y, body_w, 1200.0);
+    let body_rect = rect(left_x + nav_w + gap, top_y, body_w, 1200.0);
 
     ui.in_rect("settings_nav", nav_rect, |ui| {
-        let items: Vec<(Icon, &str)> = SettingsTab::ALL.iter().map(|(_, ic, lbl)| (*ic, *lbl)).collect();
-        let mut sel = SettingsTab::ALL
-            .iter()
-            .position(|(t, _, _)| *t == app.settings_tab)
-            .unwrap_or(0);
-        if nav_list(ui, &mut sel, &items) {
-            app.settings_tab = SettingsTab::ALL[sel].0;
+        if compact_rail {
+            ui.align = Align::Center;
+            ui.spacing = 6.0;
+            for &(tab, ic, lbl) in SettingsTab::ALL {
+                let active = app.settings_tab == tab;
+                if ui
+                    .add(Button::icon_only(ic).plain().selected(active))
+                    .on_hover_text(ui, lbl)
+                    .clicked()
+                {
+                    app.settings_tab = tab;
+                }
+            }
+        } else {
+            let items: Vec<(Icon, &str)> = SettingsTab::ALL.iter().map(|(_, ic, lbl)| (*ic, *lbl)).collect();
+            let mut sel = SettingsTab::ALL
+                .iter()
+                .position(|(t, _, _)| *t == app.settings_tab)
+                .unwrap_or(0);
+            if nav_list(ui, &mut sel, &items) {
+                app.settings_tab = SettingsTab::ALL[sel].0;
+            }
         }
     });
 
@@ -98,6 +115,17 @@ fn tab_general(app: &mut AetherApp, ui: &mut Ui) {
             }
         });
     });
+
+    ui.space(10.0);
+
+    section(ui, "About Aether", |ui| {
+        ui.horizontal(|ui| {
+            ui.strong("Aether");
+            ui.spacer();
+            ui.caption("Version 1.0.0");
+        });
+        ui.secondary("Pure-Rust Liquid Glass desktop music player with lossless native DSP, synced lyrics, and multi-platform library integration.");
+    });
 }
 
 fn tab_playback(app: &mut AetherApp, ui: &mut Ui) {
@@ -106,11 +134,18 @@ fn tab_playback(app: &mut AetherApp, ui: &mut Ui) {
 
     section(ui, "Playback & Spatial Sound", |ui| {
         SettingsRow::new("Volume").icon(Icon::Volume, Color::BLUE).show(ui, |ui| {
-            if ui.add(Slider::new(&mut app.dsp.volume, 0.0..=1.0).width(210.0).tint(pal.accent)).changed() {
-                app.dsp.muted = false;
+            let mut eff_vol = if app.dsp.muted { 0.0 } else { app.dsp.volume };
+            if ui.add(Slider::new(&mut eff_vol, 0.0..=1.0).width(210.0).tint(pal.accent)).changed() {
+                app.dsp.volume = eff_vol;
+                app.dsp.muted = eff_vol <= 0.001;
                 dsp_changed = true;
             }
-            ui.caption(&format!("{:.0}%", app.dsp.volume * 100.0));
+            let vol_lbl = if app.dsp.muted {
+                "Muted".to_string()
+            } else {
+                format!("{:.0}%", app.dsp.volume * 100.0)
+            };
+            ui.caption(&vol_lbl);
         });
 
         let mut is_8d = app.dsp.effect == AudioEffect::Sound8D;
@@ -518,9 +553,9 @@ fn tab_appearance(app: &mut AetherApp, ui: &mut Ui) {
     }
 }
 
-fn tab_performance(app: &mut AetherApp, ui: &mut Ui, info: &FrameInfo) {
-    section(ui, "GPU Quality & Battery", |ui| {
-        SettingsRow::new("Liquid Glass Shader Quality").icon(Icon::Flash, Color::YELLOW).show(ui, |ui| {
+fn tab_performance(app: &mut AetherApp, ui: &mut Ui, _info: &FrameInfo) {
+    section(ui, "Graphics & Battery", |ui| {
+        SettingsRow::new("Liquid Glass Visual Quality").icon(Icon::Flash, Color::YELLOW).show(ui, |ui| {
             let mut q_idx = match ui.ctx.quality {
                 Quality::Auto => 0,
                 Quality::Full => 1,
@@ -541,22 +576,6 @@ fn tab_performance(app: &mut AetherApp, ui: &mut Ui, info: &FrameInfo) {
             .show(ui, |ui| {
                 ui.add(Toggle::new(&mut app.energy_saver));
             });
-    });
-
-    ui.space(10.0);
-
-    section(ui, "Live GPU Engine Telemetry", |ui| {
-        ui.secondary(&format!(
-            "UI: {:.2} ms  •  Encode: {:.2} ms  •  GPU: {}  •  Frame Interval: {:.1} ms  •  Active Quality: {:?}",
-            info.ui_ms,
-            info.encode_ms,
-            info.gpu
-                .gpu_ms
-                .map(|m| format!("{m:.2} ms"))
-                .unwrap_or_else(|| "n/a".into()),
-            info.interval_ms,
-            info.gpu.quality
-        ));
     });
 
     ui.space(10.0);

@@ -86,39 +86,49 @@ pub fn show(app: &mut AetherApp, ctx: &mut Context, area: Rect) {
             let img = app.covers.get_or_request(ui.ctx, art_url);
 
             let ar = ui.allocate_response(vec2(art_sz, art_sz), Sense::Hover).rect;
-            let pulse = 1.0 + app.audio_snap.bass * 0.035;
+            let bass = app.audio_snap.bass.clamp(0.0, 1.0);
+            let energy = app.audio_snap.energy.clamp(0.0, 1.0);
+            let pulse = 1.0 + bass * 0.035;
             let art_draw = Rect::from_center_size(ar.center(), ar.size() * pulse);
             {
                 let mut p = ui.painter();
+                // Luminous multi-tone album art bloom (dual ambient halos)
                 p.shadow(
-                    art_draw.translate(vec2(0.0, 14.0)),
+                    art_draw.translate(vec2(-10.0, 10.0)),
                     26.0,
-                    36.0,
-                    pal.accent.alpha(0.28 + app.audio_snap.bass * 0.25),
+                    48.0,
+                    pal.glow.fade(0.65 + bass * 0.35),
+                );
+                p.shadow(
+                    art_draw.translate(vec2(12.0, 14.0)),
+                    26.0,
+                    42.0,
+                    pal.glow2.fade(0.55 + energy * 0.35),
                 );
                 p.image(art_draw, 26.0, img, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
-                p.stroke(art_draw, 26.0, 1.2, Color::white(0.18));
+                p.stroke(art_draw, 26.0, 1.25, Color::white(0.22));
             }
 
-            // Live 32-band GPU FFT Spectrum Bar Strip
+            // Live 32-band GPU FFT Sound Wave Visualizer (centered symmetric wave bars)
             let spec_w = art_sz;
-            let spec_r = ui.allocate(vec2(spec_w, 42.0));
+            let spec_r = ui.allocate(vec2(spec_w, 46.0));
             {
                 let mut p = ui.painter();
                 let bw = spec_w / 32.0;
+                let mid_y = spec_r.center().y;
                 for i in 0..32 {
-                    let v = app.audio_snap.bands[i].clamp(0.04, 1.0);
-                    let bh = v * 38.0;
+                    let v = app.audio_snap.bands[i].clamp(0.05, 1.0);
+                    let bh = (v * 40.0).max(4.0);
                     let col = pal.accent.lerp(pal.glow2.alpha(1.0), i as f32 / 31.0);
                     p.fill(
                         rect(
                             spec_r.min.x + i as f32 * bw + 1.5,
-                            spec_r.max.y - bh,
+                            mid_y - bh * 0.5,
                             (bw - 3.0).max(2.5),
                             bh,
                         ),
                         Corner::Capsule,
-                        col.alpha(0.88),
+                        col.alpha(0.86),
                     );
                 }
             }

@@ -35,7 +35,7 @@ pub fn show(app: &mut AetherApp, ui: &mut Ui) {
         let r = ui.add(
             TextEdit::new(&mut app.global_search)
                 .search()
-                .hint("Search Spotify songs, playlists, albums, artists, or paste a Spotify URL...")
+                .hint("Search Spotify & SoundCloud songs, playlists, albums, artists, or paste a URL...")
                 .width((ui.available_width() - 120.0).max(200.0)),
         );
         if r.focused && ui.ctx.input.take_key(Key::Enter) {
@@ -75,10 +75,10 @@ pub fn show(app: &mut AetherApp, ui: &mut Ui) {
         ui.space(6.0);
     }
 
-    if app.search_loading {
+    if app.search_loading && app.soundcloud_loading {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.secondary("Searching Spotify catalog...");
+            ui.secondary("Searching Spotify & SoundCloud...");
         });
         return;
     }
@@ -87,7 +87,8 @@ pub fn show(app: &mut AetherApp, ui: &mut Ui) {
         || !app.search_results.tracks.is_empty()
         || !app.search_results.playlists.is_empty()
         || !app.search_results.albums.is_empty()
-        || !app.search_results.artists.is_empty();
+        || !app.search_results.artists.is_empty()
+        || !app.soundcloud_results.is_empty();
 
     if !has_results {
         // Browse Categories colorful grid
@@ -132,21 +133,30 @@ pub fn show(app: &mut AetherApp, ui: &mut Ui) {
     let mut tab_idx = match app.search_tab {
         SearchTab::All => 0,
         SearchTab::Songs => 1,
-        SearchTab::Playlists => 2,
-        SearchTab::Albums => 3,
-        SearchTab::Artists => 4,
+        SearchTab::SoundCloud => 2,
+        SearchTab::Playlists => 3,
+        SearchTab::Albums => 4,
+        SearchTab::Artists => 5,
     };
-    ui.add(Segmented::new(&mut tab_idx, &["All", "Songs", "Playlists", "Albums", "Artists"]).fit());
+    ui.add(
+        Segmented::new(
+            &mut tab_idx,
+            &["All", "Songs", "SoundCloud", "Playlists", "Albums", "Artists"],
+        )
+        .fit(),
+    );
     app.search_tab = match tab_idx {
         1 => SearchTab::Songs,
-        2 => SearchTab::Playlists,
-        3 => SearchTab::Albums,
-        4 => SearchTab::Artists,
+        2 => SearchTab::SoundCloud,
+        3 => SearchTab::Playlists,
+        4 => SearchTab::Albums,
+        5 => SearchTab::Artists,
         _ => SearchTab::All,
     };
     ui.space(8.0);
 
     let results = app.search_results.clone();
+    let sc_results = app.soundcloud_results.clone();
 
     if app.search_tab == SearchTab::All {
         if let Some(ref top) = results.top_result {
@@ -163,6 +173,24 @@ pub fn show(app: &mut AetherApp, ui: &mut Ui) {
             search_track_row(app, ui, tr, &results.tracks, i, pal);
         }
         ui.space(10.0);
+    }
+
+    if matches!(app.search_tab, SearchTab::All | SearchTab::SoundCloud) {
+        if app.search_tab == SearchTab::SoundCloud && app.soundcloud_loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.secondary("Searching SoundCloud...");
+            });
+        } else if !sc_results.is_empty() {
+            ui.subheading("SoundCloud");
+            let limit = if app.search_tab == SearchTab::All { 6 } else { 40 };
+            for (i, tr) in sc_results.iter().take(limit).enumerate() {
+                search_track_row(app, ui, tr, &sc_results, i, pal);
+            }
+            ui.space(10.0);
+        } else if app.search_tab == SearchTab::SoundCloud {
+            ui.secondary("No SoundCloud tracks found for this query.");
+        }
     }
 
     if matches!(app.search_tab, SearchTab::All | SearchTab::Playlists) && !results.playlists.is_empty() {
