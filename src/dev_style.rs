@@ -216,14 +216,14 @@ pub fn render_dev_inspector(
             ui.horizontal(|ui| {
                 ui.styled_text("DEV INSPECTOR (F12)", TextStyle::new(13.0).weight(Weight::Heavy), Color::WHITE);
                 ui.spacer();
-                if ui.add(Button::icon_only(Icon::X).plain().small()).clicked() {
+                if ui.add(Button::icon_only(Icon::Close).plain().small()).clicked() {
                     *open = false;
                 }
             });
             ui.caption(&format!(
                 "Hot-reloads: {} • {:.1}ms/frame",
                 watcher.reload_count,
-                info.dt * 1000.0
+                info.interval_ms
             ));
             if let Some(ref err) = watcher.last_error {
                 ui.styled_text(err, TextStyle::new(11.0), Color::RED);

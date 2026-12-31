@@ -32,7 +32,7 @@ pub fn render_app(app: &mut AetherApp, ctx: &mut Context, info: &FrameInfo) {
     app.poll_background_events(ctx);
     if app.dev_watcher.poll(&mut app.dev_style) {
         app.sidebar_width = app.dev_style.sidebar_width.clamp(190.0, 340.0);
-        ctx.toast_icon(Icon::Sliders, format!("Dev hot-reload #{}", app.dev_watcher.reload_count));
+        ctx.toast(Some(Icon::Sliders), format!("Dev hot-reload #{}", app.dev_watcher.reload_count));
         ctx.request_repaint();
     }
 
@@ -1356,7 +1356,7 @@ fn render_modals(app: &mut AetherApp, ctx: &mut Context) {
             for &fx in &[
                 AudioEffect::None,
                 AudioEffect::Reverb,
-                AudioEffect::BassBoost,
+                AudioEffect::Echo,
                 AudioEffect::LoFi,
             ] {
                 let active = app.dsp.effect == fx;
